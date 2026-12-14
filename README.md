@@ -74,7 +74,27 @@ flowchart LR
 
 ### Instalar y abrir
 
-Abre PowerShell en la carpeta del repositorio:
+La primera vez, haz doble clic en `instalar.cmd` (o ejecútalo en la terminal). Crea el entorno
+virtual, instala las dependencias y el proyecto. Solo hay que hacerlo una vez:
+
+```powershell
+.\instalar.cmd
+```
+
+A partir de ahí, abre la aplicación con un único comando. Se encarga del entorno, arranca el
+servidor y abre el navegador automáticamente:
+
+```powershell
+.\iniciar.cmd
+```
+
+Abre [http://127.0.0.1:8765](http://127.0.0.1:8765). Desde **Conectar**, completa el acceso en la página oficial de LALIGA y selecciona la liga. La URL de retorno OAuth puede incluir un código temporal: no la publiques ni la compartas.
+
+Puedes pasar opciones al comando web, por ejemplo `.\iniciar.cmd --port 9000` o
+`.\iniciar.cmd --no-browser`. Detén el servidor con `Ctrl+C` en la terminal o cerrando la ventana.
+
+<details>
+<summary>Instalación manual (alternativa)</summary>
 
 ```powershell
 py -3.11 -m venv .venv
@@ -84,15 +104,13 @@ python -m pip install -e .
 fantasy-advisor web
 ```
 
-Abre [http://127.0.0.1:8765](http://127.0.0.1:8765). Desde **Conectar**, completa el acceso en la página oficial de LALIGA y selecciona la liga. La URL de retorno OAuth puede incluir un código temporal: no la publiques ni la compartas.
-
 Para actualizar precios y posibles alineaciones desde la terminal:
 
 ```powershell
 fantasy-advisor sync --prices-only
 ```
 
-Detén el servidor con `Ctrl+C` en la terminal.
+</details>
 
 ## Comandos
 
