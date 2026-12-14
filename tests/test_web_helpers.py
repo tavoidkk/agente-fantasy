@@ -1,13 +1,19 @@
 import unittest
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
+from fantasy_advisor import web
 from fantasy_advisor.web import (
+    _PROGRESS_STEPS,
     _clause_raise_cost,
+    _current_progress,
     _daily_rewards,
+    _ff_cache_stale,
     _kickoff_datetime,
     _money_estimate,
     _money_flows,
     _payload_etag,
+    _set_progress,
 )
 
 
@@ -98,6 +104,74 @@ class RivalMoneyTests(unittest.TestCase):
     def test_daily_rewards_are_zero_without_dates(self):
         self.assertEqual(_daily_rewards([], "2026-12-11T10:00:00+01:00"), 0)
         self.assertEqual(_daily_rewards(None, "2026-12-11T10:00:00+01:00"), 0)
+
+
+class ProgressReportTests(unittest.TestCase):
+    """The rebuild publishes an ordered, monotonic progress model for the UI."""
+
+    def setUp(self):
+        self._previous = web._dashboard_state.get("progress")
+
+    def tearDown(self):
+        web._dashboard_state["progress"] = self._previous
+
+    def test_checkpoints_are_ordered_and_bounded(self):
+        percentages = [pct for pct, _label in _PROGRESS_STEPS.values()]
+        self.assertEqual(percentages, sorted(percentages))
+        self.assertTrue(all(0 <= pct <= 100 for pct in percentages))
+        self.assertEqual(set(_PROGRESS_STEPS), {
+            "inicio", "sesion", "futbolfantasy", "plantilla", "actividad",
+            "rivales", "mercado", "guardando",
+        })
+
+    def test_named_step_uses_its_checkpoint_and_label(self):
+        _set_progress("actividad")
+        progress = _current_progress()
+        self.assertEqual(progress["step"], "actividad")
+        self.assertEqual(progress["pct"], _PROGRESS_STEPS["actividad"][0])
+        self.assertEqual(progress["label"], _PROGRESS_STEPS["actividad"][1])
+        self.assertFalse(progress["indeterminate"])
+
+    def test_explicit_percentage_is_clamped(self):
+        _set_progress("actividad", pct=123)
+        self.assertEqual(_current_progress()["pct"], 100.0)
+        _set_progress("actividad", pct=-4)
+        self.assertEqual(_current_progress()["pct"], 0.0)
+
+    def test_indeterminate_phases_carry_a_message(self):
+        _set_progress("futbolfantasy", indeterminate=True)
+        progress = _current_progress()
+        self.assertTrue(progress["indeterminate"])
+
+    def test_custom_detail_overrides_the_default_label(self):
+        _set_progress("actividad", detail="Leyendo la página 12")
+        self.assertEqual(_current_progress()["label"], "Leyendo la página 12")
+
+
+class FutbolFantasyCacheTests(unittest.TestCase):
+    """FF sync must never block the panel: staleness picks the background path."""
+
+    def _patch(self, price, lineup):
+        return patch.multiple(
+            "fantasy_advisor.web.storage",
+            latest_price_sync=lambda: price, latest_lineup_sync=lambda: lineup)
+
+    def test_missing_cache_is_stale(self):
+        with self._patch(None, None):
+            self.assertTrue(_ff_cache_stale())
+
+    def test_fresh_cache_is_not_stale(self):
+        now = datetime.now(timezone.utc).isoformat()
+        with self._patch(now, now):
+            self.assertFalse(_ff_cache_stale())
+
+    def test_old_or_unparseable_cache_is_stale(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._patch(old, now):
+            self.assertTrue(_ff_cache_stale())
+        with self._patch("no-es-una-fecha", now):
+            self.assertTrue(_ff_cache_stale())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import storage
 from . import auth
+from . import config
 from .advisor import build_report
 from .clubs import club_slug as _club_slug
 from .decisions import bid_guidance, league_premiums, manager_purchase_cost, purchase_cost
@@ -32,8 +33,11 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 POSITION_NAMES = {1: "Portero", 2: "Defensa", 3: "Medio", 4: "Delantero", 5: "Entrenador"}
 POSITION_SHORT = {"Portero": "POR", "Defensa": "DEF", "Medio": "MED", "Delantero": "DEL", "Entrenador": "ENT"}
 _dashboard_lock = threading.Lock()
-_dashboard_state: dict = {"loading": False, "data": None, "error": None, "refreshedAt": 0.0}
+_dashboard_state: dict = {"loading": False, "data": None, "error": None, "refreshedAt": 0.0,
+                          "progress": None}
 _dashboard_context: dict = {}
+_ff_sync_lock = threading.Lock()
+_ff_sync_state: dict = {"running": False, "startedAt": None, "finishedAt": None, "error": None}
 _club_catalog_cache: dict[str, tuple[float, dict[str, str], dict[str, str]]] = {}
 _pending_auth: dict[str, tuple[str, str, float]] = {}
 # F0: cheap, in-memory diagnostics. Never exposed outside localhost.
@@ -43,6 +47,86 @@ _diagnostics: dict = {
 }
 _AUTO_REFRESH_SECONDS = 300
 DASHBOARD_SCHEMA_VERSION = 6
+
+# Ordered progress checkpoints for the dashboard rebuild. `pct` is a target the
+# browser animates towards, so the bar keeps moving even between checkpoints.
+_PROGRESS_STEPS: dict[str, tuple[float, str]] = {
+    "inicio": (3, "Iniciando el panel"),
+    "sesion": (16, "Leyendo tu liga"),
+    "futbolfantasy": (34, "Sincronizando precios de FutbolFantasy"),
+    "plantilla": (58, "Preparando plantilla y mercado"),
+    "actividad": (78, "Leyendo la actividad de la liga"),
+    "rivales": (90, "Analizando equipos rivales"),
+    "mercado": (96, "Calculando cláusulas y oportunidades"),
+    "guardando": (99, "Guardando el panel"),
+}
+
+
+def _set_progress(step: str, *, pct: float | None = None, indeterminate: bool = False,
+                  detail: str | None = None) -> None:
+    """Publish the current rebuild phase so the UI can show a live progress bar."""
+    base_pct, label = _PROGRESS_STEPS.get(step, (None, step))
+    if pct is None:
+        value = base_pct
+    else:
+        value = max(0.0, min(100.0, round(float(pct), 1)))
+    with _dashboard_lock:
+        _dashboard_state["progress"] = {
+            "step": step,
+            "label": detail or label,
+            "pct": value,
+            "indeterminate": bool(indeterminate),
+        }
+
+
+def _current_progress() -> dict | None:
+    with _dashboard_lock:
+        progress = _dashboard_state.get("progress")
+        return dict(progress) if progress else None
+
+
+def _ff_cache_stale() -> bool:
+    """True when the FutbolFantasy cache is missing or older than FF_CACHE_SECONDS."""
+    for last in (storage.latest_price_sync(), storage.latest_lineup_sync()):
+        if not last:
+            return True
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds()
+        except ValueError:
+            return True
+        if age >= config.FF_CACHE_SECONDS:
+            return True
+    return False
+
+
+def _ff_sync_worker(force: bool) -> None:
+    try:
+        _sync_prices(force=force)
+        _sync_lineups(force=force)
+        with _ff_sync_lock:
+            _ff_sync_state["error"] = None
+    except Exception:
+        with _ff_sync_lock:
+            _ff_sync_state["error"] = "No se pudieron actualizar los precios de FutbolFantasy."
+    finally:
+        with _ff_sync_lock:
+            _ff_sync_state.update(running=False,
+                                  finishedAt=datetime.now(timezone.utc).isoformat())
+    # With fresh prices in place, refresh the panel so the UI reflects them.
+    _start_dashboard_refresh(force=True)
+
+
+def _start_ff_sync(force: bool = False) -> bool:
+    """Refresh FutbolFantasy in the background. Returns True when a sync was started."""
+    with _ff_sync_lock:
+        if _ff_sync_state["running"]:
+            return False
+        if not force and not _ff_cache_stale():
+            return False
+        _ff_sync_state.update(running=True, startedAt=datetime.now(timezone.utc).isoformat(),
+                              error=None)
+    threading.Thread(target=_ff_sync_worker, args=(force,), daemon=True).start()
+    return True
 
 
 def _payload_etag(payload: dict) -> str:
@@ -846,16 +930,24 @@ def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
     selected = storage.get_setting("selected_league_id")
     if not selected:
         raise ValueError("No hay liga seleccionada. Ejecuta fantasy-advisor connect.")
+    _set_progress("sesion")
     leagues = client.leagues()
     league_id, team_id = league_id_and_team_id(leagues, selected)
     league = next(row for row in leagues if str(row.get("id")) == league_id)
     team = client.team(league_id, team_id)
     stage("sesion")
-    _sync_prices()
-    _sync_lineups()
+    if storage.latest_ff_players():
+        # Prices and lineups refresh in the background; the panel is never blocked on it.
+        _start_ff_sync()
+    else:
+        # First run (empty cache): we need FF data before the panel can be useful.
+        _set_progress("futbolfantasy", indeterminate=True)
+        _sync_prices()
+        _sync_lineups()
     ff_players = storage.latest_ff_players()
     probable = storage.latest_ff_lineups()
     stage("sincronizacion")
+    _set_progress("plantilla")
     market = _unwrap_list(client.market(league_id))
     report = build_report(team, ff_players, probable, market)
     # Team and market payloads often omit the portrait URL. The full player
@@ -914,6 +1006,7 @@ def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
     raw_activity = []
     activity_complete = False
     activity_last_page = -1
+    _set_progress("actividad")
     for page in range(101):
         try:
             events = client.activity(league_id, page)
@@ -924,6 +1017,8 @@ def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
             break
         raw_activity.extend(events)
         activity_last_page = page
+        # Asymptotic estimate: the bar advances but never claims to be finished.
+        _set_progress("actividad", pct=78 + 10 * page / (page + 8))
     activity_market = market
     activity_teams = teams
     activity_player_catalog = [*player_catalog, *(team.get("players") or []), *activity_market]
@@ -951,6 +1046,7 @@ def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
             master_to_ff[master_id] = str(ff["player_id"])
     storage.seed_league_values_from_ff(league_id, master_to_ff)
     stage("actividad")
+    _set_progress("rivales")
     own_team_row = next((row for row in teams
                          if isinstance(row, dict) and str(row.get("id")) == own_id), {})
     own_manager = own_team_row.get("manager") or team.get("manager") or {}
@@ -1154,6 +1250,7 @@ def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
             radar.append(player)
     radar.sort(key=lambda p: radar_sort_key(p, observed_at))
     stage("rivales")
+    _set_progress("mercado")
 
     own_player_rows = [p for p in roster if p["position"] != "Entrenador"]
     own_averages = sorted(p["averagePoints"] for p in own_player_rows if p["averagePoints"] is not None)
@@ -1310,6 +1407,7 @@ def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
     upcoming = [match for match in fixtures
                 if match["kickoffAt"] and match["kickoffAt"] >= observed_at][:12]
     stage("mercado")
+    _set_progress("guardando")
     with _dashboard_lock:
         _dashboard_context = {
             "selected": selected, "loaded_at": time.monotonic(), "league_id": league_id,
@@ -1377,13 +1475,17 @@ def _refresh_dashboard_worker():
         with _dashboard_lock:
             _dashboard_state.update(loading=False, data=result, error=None,
                                     refreshedAt=time.monotonic())
+            _dashboard_state["progress"] = {"step": "listo", "label": "Listo", "pct": 100,
+                                            "indeterminate": False}
             _diagnostics["lastRefreshSeconds"] = round(time.monotonic() - started_clock, 2)
             _diagnostics["lastRefreshAt"] = started_at
             _diagnostics["refreshCount"] += 1
     except Exception:
         with _dashboard_lock:
-            _dashboard_state.update(loading=False, data=None,
+            # Keep the last good snapshot: a transient failure must not blank the panel.
+            _dashboard_state.update(loading=False,
                                     error="No se pudieron cargar los datos. Revisa Cuenta y liga y vuelve a actualizar.")
+            _dashboard_state["progress"] = None
             _diagnostics["errorCount"] += 1
             _diagnostics["lastRefreshSeconds"] = round(time.monotonic() - started_clock, 2)
             _diagnostics["lastRefreshAt"] = started_at
@@ -1397,6 +1499,8 @@ def _start_dashboard_refresh(force: bool = False):
         if not force and _dashboard_state["data"] and fresh:
             return
         _dashboard_state.update(loading=True, error=None)
+        _dashboard_state["progress"] = {"step": "inicio", "label": _PROGRESS_STEPS["inicio"][1],
+                                        "pct": _PROGRESS_STEPS["inicio"][0], "indeterminate": False}
         threading.Thread(target=_refresh_dashboard_worker, daemon=True).start()
 
 
@@ -1574,7 +1678,24 @@ class _Handler(BaseHTTPRequestHandler):
                 diagnostics["profile"] = None
             diagnostics["serverTime"] = datetime.now(timezone.utc).isoformat()
             diagnostics["autoRefreshSeconds"] = _AUTO_REFRESH_SECONDS
+            with _ff_sync_lock:
+                diagnostics["ffSync"] = dict(_ff_sync_state)
+            diagnostics["progress"] = _current_progress()
             self._json(200, diagnostics)
+            return
+        if path == "/api/progress":
+            with _dashboard_lock:
+                state = dict(_dashboard_state)
+            with _ff_sync_lock:
+                ff = dict(_ff_sync_state)
+            self._json(200, {
+                "loading": state["loading"],
+                "error": state["error"],
+                "progress": state["progress"],
+                "refreshedAt": state["refreshedAt"],
+                "ffSync": {"running": ff["running"], "error": ff["error"]},
+                "serverTime": datetime.now(timezone.utc).isoformat(),
+            })
             return
         if path == "/api/dashboard":
             selected = str(storage.get_setting("selected_league_id") or "default")
@@ -1601,7 +1722,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif state["error"]:
                 self._json(503, {"error": state["error"]})
             else:
-                self._json(202, {"loading": True})
+                self._json(202, {"loading": True, "progress": state["progress"]})
             return
         if path == "/api/draft":
             draft = storage.get_lineup_draft("default")
@@ -1731,7 +1852,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/refresh":
             _start_dashboard_refresh(force=True)
-            self._json(202, {"loading": True})
+            _start_ff_sync(force=True)
+            self._json(202, {"loading": True, "progress": _current_progress()})
             return
         if path != "/api/draft":
             self._json(404, {"error": "No encontrado"})
