@@ -143,6 +143,29 @@ def connect_db() -> sqlite3.Connection:
             amount INTEGER NOT NULL,
             PRIMARY KEY (league_id, player_id)
         );
+        CREATE TABLE IF NOT EXISTS dashboard_snapshots (
+            league_id TEXT NOT NULL, account_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL, updated_at TEXT NOT NULL, etag TEXT,
+            PRIMARY KEY (league_id, account_key)
+        );
+        CREATE TABLE IF NOT EXISTS market_listings (
+            league_id TEXT NOT NULL, listing_id TEXT NOT NULL,
+            master_id TEXT, first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL, asking INTEGER, market_type TEXT,
+            PRIMARY KEY (league_id, listing_id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_market_listings_master
+            ON market_listings(league_id, master_id);
+        CREATE TABLE IF NOT EXISTS sync_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+            started_at TEXT NOT NULL, finished_at TEXT,
+            status TEXT NOT NULL DEFAULT 'running', detail TEXT
+        );
+        CREATE TABLE IF NOT EXISTS profile (
+            account_key TEXT PRIMARY KEY, manager_id TEXT,
+            manager_name TEXT, league_id TEXT, league_name TEXT,
+            updated_at TEXT NOT NULL
+        );
         """
     )
     draft_columns = {row["name"] for row in conn.execute("PRAGMA table_info(lineup_drafts)")}
@@ -321,9 +344,39 @@ def save_ff_players(players: Iterable[dict], observed_at: str) -> int:
     return len(rows)
 
 
+def _ff_team_clubs(players: list[dict], lineups: list[dict]) -> dict[str, str]:
+    """Derive FutbolFantasy ``team_id`` -> club slug from lineup rows.
+
+    FF publishes a numeric ``team_id`` for prices but only a three-letter code
+    plus the club slug for lineups. Joining both tables by normalized name and
+    majority-voting the club per team is stable enough to disambiguate players
+    from the same name. Teams without a clear majority stay unmapped.
+    """
+    by_name: dict[str, list[dict]] = {}
+    for player in players:
+        by_name.setdefault(player.get("normalized_name") or "", []).append(player)
+    votes: dict[str, dict[str, int]] = {}
+    for row in lineups:
+        club = row.get("club_slug")
+        if not club:
+            continue
+        for player in by_name.get(row.get("normalized_name") or "", []):
+            team_id = str(player.get("team_id") or "")
+            if not team_id:
+                continue
+            counts = votes.setdefault(team_id, {})
+            counts[club] = counts.get(club, 0) + 1
+    mapping: dict[str, str] = {}
+    for team_id, counts in votes.items():
+        club, best = max(counts.items(), key=lambda item: item[1])
+        if best >= max(3, sum(counts.values()) * 0.8):
+            mapping[team_id] = club
+    return mapping
+
+
 def latest_ff_players() -> list[dict]:
     with connect_db() as conn:
-        return [dict(row) for row in conn.execute(
+        players = [dict(row) for row in conn.execute(
             """SELECT p.*, s.value_1d, s.value_2d, s.value_3d,
                       s.value_7d, s.value_14d, s.value_30d,
                       s.pct_1d, s.pct_2d, s.pct_3d,
@@ -333,6 +386,13 @@ def latest_ff_players() -> list[dict]:
                  ON s.player_id = p.player_id AND s.observed_at = p.fetched_at
                ORDER BY p.name COLLATE NOCASE"""
         )]
+        lineups = [dict(row) for row in conn.execute(
+            "SELECT normalized_name, club_slug FROM ff_lineups "
+            "WHERE club_slug IS NOT NULL AND club_slug <> ''")]
+    team_clubs = _ff_team_clubs(players, lineups)
+    for player in players:
+        player["club_slug"] = team_clubs.get(str(player.get("team_id") or ""))
+    return players
 
 
 def find_ff_player(query: str) -> dict | None:
@@ -503,3 +563,125 @@ def get_lineup_draft(draft_id: str) -> dict | None:
     result = dict(row)
     result["player_ids"] = json.loads(result["player_ids"])
     return result
+
+
+def save_dashboard_snapshot(league_id: str, account_key: str, payload: dict,
+                            etag: str) -> None:
+    """Persist the last good dashboard so the next paint never waits on LALIGA."""
+    import json
+    updated_at = str(payload.get("updatedAt") or "")
+    with connect_db() as conn:
+        conn.execute(
+            """INSERT INTO dashboard_snapshots
+               (league_id, account_key, payload_json, updated_at, etag)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(league_id, account_key) DO UPDATE SET
+                 payload_json=excluded.payload_json, updated_at=excluded.updated_at,
+                 etag=excluded.etag""",
+            (str(league_id), str(account_key), json.dumps(payload, ensure_ascii=False),
+             updated_at, etag),
+        )
+
+
+def load_dashboard_snapshot(league_id: str, account_key: str) -> dict | None:
+    """Return the persisted snapshot plus its storage metadata."""
+    import json
+    with connect_db() as conn:
+        row = conn.execute(
+            "SELECT payload_json, updated_at, etag FROM dashboard_snapshots "
+            "WHERE league_id=? AND account_key=?", (str(league_id), str(account_key)),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return {"data": payload, "updatedAt": row["updated_at"], "etag": row["etag"]}
+
+
+def track_market_listings(league_id: str, rows: list[dict], observed_at: str) -> dict[str, str]:
+    """Remember when each listing id first appeared; return id -> first_seen_at.
+
+    The LALIGA feed does not publish an expiration timestamp. Tracking local
+    first detection gives an honest, clearly labelled 24 h reference instead
+    of inventing game data.
+    """
+    first_seen: dict[str, str] = {}
+    with connect_db() as conn:
+        for row in rows:
+            listing_id = str(row.get("id") or "")
+            if not listing_id or listing_id == "None":
+                continue
+            existing = conn.execute(
+                "SELECT first_seen_at FROM market_listings WHERE league_id=? AND listing_id=?",
+                (league_id, listing_id),
+            ).fetchone()
+            if existing:
+                first_seen[listing_id] = existing["first_seen_at"]
+                conn.execute(
+                    "UPDATE market_listings SET last_seen_at=?, asking=?, market_type=? "
+                    "WHERE league_id=? AND listing_id=?",
+                    (observed_at, row.get("asking"), row.get("listingType"), league_id, listing_id),
+                )
+            else:
+                first_seen[listing_id] = observed_at
+                conn.execute(
+                    """INSERT INTO market_listings
+                       (league_id, listing_id, master_id, first_seen_at, last_seen_at,
+                        asking, market_type) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (league_id, listing_id, str(row.get("masterId") or ""), observed_at,
+                     observed_at, row.get("asking"), row.get("listingType")),
+                )
+    return first_seen
+
+
+def start_sync_run(kind: str, started_at: str) -> int:
+    with connect_db() as conn:
+        cursor = conn.execute(
+            "INSERT INTO sync_runs(kind, started_at, status) VALUES (?, ?, 'running')",
+            (kind, started_at),
+        )
+        return int(cursor.lastrowid or 0)
+
+
+def finish_sync_run(run_id: int, finished_at: str, status: str,
+                    detail: str | None = None) -> None:
+    if not run_id:
+        return
+    with connect_db() as conn:
+        conn.execute(
+            "UPDATE sync_runs SET finished_at=?, status=?, detail=? WHERE id=?",
+            (finished_at, status, detail or "", run_id),
+        )
+
+
+def latest_sync_runs(limit: int = 10) -> list[dict]:
+    with connect_db() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (max(1, min(limit, 50)),))]
+
+
+def save_profile(account_key: str, manager_id: str | None, manager_name: str | None,
+                 league_id: str | None, league_name: str | None,
+                 updated_at: str) -> None:
+    with connect_db() as conn:
+        conn.execute(
+            """INSERT INTO profile
+               (account_key, manager_id, manager_name, league_id, league_name, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(account_key) DO UPDATE SET
+                 manager_id=excluded.manager_id, manager_name=excluded.manager_name,
+                 league_id=excluded.league_id, league_name=excluded.league_name,
+                 updated_at=excluded.updated_at""",
+            (str(account_key), manager_id, manager_name, league_id, league_name, updated_at),
+        )
+
+
+def load_profile(account_key: str = "default") -> dict | None:
+    with connect_db() as conn:
+        row = conn.execute("SELECT * FROM profile WHERE account_key=?",
+                           (str(account_key),)).fetchone()
+    return dict(row) if row else None

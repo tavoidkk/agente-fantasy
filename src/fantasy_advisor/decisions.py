@@ -148,7 +148,10 @@ def bid_guidance(listing: dict, balance: int | None, premiums: dict,
         quality_bonus += 1.5
     trend_bonus = 2.0 if isinstance(trend, (int, float)) and trend > 0 else (
         -3.0 if isinstance(trend, (int, float)) and trend < 0 else 0.0)
-    target_pct = min(100.0, max(0.0, base_pct + quality_bonus + trend_bonus))
+    # The target is the evidence-backed premium alone. Quality/trend signals
+    # widen the maximum we would pay, not the opening bid; keeping them apart
+    # makes ``target`` an honest starting point and ``ceiling`` the hard stop.
+    target_pct = min(100.0, max(0.0, base_pct))
     observed_upper = basis.get("p75Pct")
     ceiling_pct = (max(base_pct, float(observed_upper)) if observed_upper is not None else base_pct)
     ceiling_pct = min(100.0, max(0.0, ceiling_pct + quality_bonus + trend_bonus))

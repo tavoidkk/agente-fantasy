@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from .matching import find_match
+from .clubs import club_slug
+from .matching import find_futbolfantasy_match, find_match
 
 POSITIONS = {1: "Portero", 2: "Defensa", 3: "Medio", 4: "Delantero"}
 COACH_POSITION_ID = 5
@@ -33,12 +34,23 @@ def _position(player: dict) -> str:
     return POSITIONS.get(_master(player).get("positionId"), "Desconocida")
 
 
+def _club_slug(player: dict) -> str | None:
+    """Best-effort club slug from the master payload, without the web catalog."""
+    master = _master(player)
+    team = master.get("team")
+    name = team.get("name") if isinstance(team, dict) else (
+        master.get("teamName") or (team if isinstance(team, str) else None))
+    return club_slug(name) if name else None
+
+
 def _lineup_info(player: dict, probable_lineups: list[dict]) -> dict | None:
     master = _master(player)
+    club, position = _club_slug(player), _position(player)
     for candidate_name in (master.get("nickname"), master.get("name")):
         if not candidate_name:
             continue
-        match = find_match(candidate_name, probable_lineups)
+        match = (find_match(candidate_name, probable_lineups, club=club, position=position)
+                 if club else find_match(candidate_name, probable_lineups))
         if match:
             return match
     return None
@@ -125,10 +137,13 @@ def build_report(team: dict, ff_players: list[dict], probable_lineups: list[dict
     unsupported = len(all_roster) - len(roster) - len(coaches)
     trends = []
     for player in roster:
+        club, position = _club_slug(player), _position(player)
         source = None
         for candidate_name in (_master(player).get("nickname"), _master(player).get("name")):
             if candidate_name:
-                source = find_match(candidate_name, ff_players)
+                source = (find_futbolfantasy_match(candidate_name, ff_players,
+                                                   club=club, position=position)
+                          if club else find_futbolfantasy_match(candidate_name, ff_players))
                 if source:
                     break
         trends.append({
@@ -147,10 +162,14 @@ def build_report(team: dict, ff_players: list[dict], probable_lineups: list[dict
         if item.get("discr") != "marketPlayerLeague":
             continue
         master = item.get("playerMaster") or {}
+        club = _club_slug({"playerMaster": master})
+        position = POSITIONS.get(master.get("positionId"), "Desconocida")
         match = None
         for candidate_name in (master.get("nickname"), master.get("name")):
             if candidate_name:
-                match = find_match(candidate_name, ff_players)
+                match = (find_futbolfantasy_match(candidate_name, ff_players,
+                                                  club=club, position=position)
+                         if club else find_futbolfantasy_match(candidate_name, ff_players))
                 if match:
                     break
         if not match:

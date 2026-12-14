@@ -10,7 +10,7 @@ from fantasy_advisor.decisions import bid_guidance, manager_purchase_cost, purch
 from fantasy_advisor.ai import explain_dashboard
 from fantasy_advisor.web import _price_days
 from fantasy_advisor import storage
-from fantasy_advisor.matching import find_match, normalize
+from fantasy_advisor.matching import find_futbolfantasy_match, find_match, normalize
 
 
 def player(player_id, position, probability=80, average=5):
@@ -189,9 +189,45 @@ class DecisionTests(unittest.TestCase):
             {"name": "carlos gimenez", "normalized_name": "carlos gimenez"},
             {"name": "jose maria gimenez", "normalized_name": "jose maria gimenez"},
             {"name": "marco de la sias", "normalized_name": "marco de la sias"},
+            {"name": "carl starfelt", "normalized_name": "carl starfelt"},
+            {"name": "thomas lemar", "normalized_name": "thomas lemar"},
+            {"name": "dani olmo", "normalized_name": "dani olmo"},
+            {"name": "jose alberto lopez", "normalized_name": "jose alberto lopez"},
         ]
         self.assertEqual(find_match("Giménez", ff_players)["name"], "jose maria gimenez")
         self.assertEqual(find_match("De Las Sías", ff_players)["name"], "marco de la sias")
+        self.assertIsNone(find_match("Starfelt", ff_players))
+        self.assertEqual(find_futbolfantasy_match("Starfelt", ff_players)["name"], "carl starfelt")
+        self.assertEqual(find_futbolfantasy_match("Lemar", ff_players)["name"], "thomas lemar")
+        self.assertEqual(find_futbolfantasy_match("Olmo", ff_players)["name"], "dani olmo")
+        self.assertEqual(find_futbolfantasy_match("José Alberto", ff_players)["name"], "jose alberto lopez")
+
+    def test_short_surname_does_not_match_ambiguous_futbolfantasy_records(self):
+        ff_players = [
+            {"name": "dani olmo", "normalized_name": "dani olmo"},
+            {"name": "miguel olmo", "normalized_name": "miguel olmo"},
+        ]
+        self.assertIsNone(find_futbolfantasy_match("Olmo", ff_players))
+
+    def test_short_prefix_does_not_match_ambiguous_futbolfantasy_records(self):
+        ff_players = [
+            {"name": "jose alberto lopez", "normalized_name": "jose alberto lopez"},
+            {"name": "jose alberto soler", "normalized_name": "jose alberto soler"},
+        ]
+        self.assertIsNone(find_futbolfantasy_match("José Alberto", ff_players))
+
+    def test_market_display_rows_require_daily_price_change(self):
+        from fantasy_advisor.web import _market_rows_with_daily_change
+        rows = [
+            {"name": "Sube", "dailyChange": 1000},
+            {"name": "Estable", "dailyChange": 0},
+            {"name": "Sin dato", "dailyChange": None},
+            {"name": "Sin campo"},
+        ]
+        self.assertEqual(
+            [row["name"] for row in _market_rows_with_daily_change(rows)],
+            ["Sube", "Estable"],
+        )
 
     def test_ai_settings_default_to_openrouter_free_and_store_key_outside_sqlite(self):
         class Vault:
