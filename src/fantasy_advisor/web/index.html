@@ -15,9 +15,15 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite" aria-busy="true">
-    <div class="loading-card"><span class="loading-spinner" aria-hidden="true"></span><b id="loading-title">Preparando tu equipo</b><small id="loading-message">Cargando los datos más recientes…</small><span class="loading-bar" aria-hidden="true"><i></i></span></div>
-  </div>
+  <dialog id="loading-overlay" class="loading-overlay" aria-labelledby="loading-title" aria-busy="true">
+    <div class="loading-card">
+      <span class="loading-spinner" aria-hidden="true"></span>
+      <b id="loading-title">Preparando tu equipo</b>
+      <small id="loading-message">Cargando los datos más recientes…</small>
+      <div class="loading-bar" id="loading-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Progreso de la actualización"><i id="loading-fill"></i></div>
+      <span class="loading-meta"><span id="loading-pct">0%</span> · actualizando hace <span id="loading-elapsed">0</span> s</span>
+    </div>
+  </dialog>
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="#inicio" aria-label="Fantasy Advisor inicio">
@@ -59,7 +65,7 @@
     <main class="main-content">
       <header class="topbar">
         <div class="breadcrumb">FANTASY ADVISOR <span>/</span> <b id="league-name">Mi liga</b></div>
-        <div class="top-actions"><div class="global-search"><input id="global-search" type="search" placeholder="Buscar jugador, club o manager…" aria-label="Búsqueda global" autocomplete="off"><div id="global-results" class="global-results" hidden></div></div><div class="sync-state"><span class="live-dot"></span> Datos sincronizados</div><button id="theme-toggle" class="icon-button" type="button" title="Cambiar tema claro u oscuro" aria-label="Cambiar tema">◐</button><button id="refresh" class="icon-button" title="Actualizar datos" aria-label="Actualizar">⟳</button><div class="avatar">GV</div></div>
+        <div class="top-actions"><div class="global-search"><input id="global-search" type="search" placeholder="Buscar jugador, club o manager…" aria-label="Búsqueda global" autocomplete="off"><div id="global-results" class="global-results" hidden></div></div><div class="sync-state" id="sync-state"><span class="live-dot"></span><span>Datos sincronizados</span></div><button id="theme-toggle" class="icon-button" type="button" title="Cambiar tema claro u oscuro" aria-label="Cambiar tema">◐</button><button id="refresh" class="icon-button" title="Actualizar datos" aria-label="Actualizar">⟳</button><div class="avatar">GV</div></div>
       </header>
 
       <section id="inicio" class="page-section">

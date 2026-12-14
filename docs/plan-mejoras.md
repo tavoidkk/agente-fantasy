@@ -14,6 +14,13 @@ Corrección posterior (19 nov 2026): radar sin orden invertido y con grupos B/C 
 cards de mercado compactas con CTA, gráfica de una sola línea, banquillo y entrenadores
 debajo del campo y scroll spy en el sidebar.
 
+Actualización (13 dic 2026): la sincronización de FutbolFantasy pasa a segundo plano y deja de
+bloquear el panel (el rebuild baja de ~60 s a ~12,5 s con la caché FF caducada); el rebuild
+publica progreso por fases en `/api/progress` y el frontend lo muestra en un modal bloqueante
+(`<dialog>`) con barra animada real solo en la carga inicial y el refresco manual, mientras el
+auto-refresco cada 60 s usa `ETag`/`If-None-Match` de forma silenciosa y conserva selección,
+formación, filtros y scroll.
+
 | Fase | Estado | Entregado | Pendiente / limitación |
 | --- | --- | --- | --- |
 | F0 | Hecho | `/api/diagnostics`, tiempos por etapa, `sync_runs`, fix de `bid_guidance` | No se creó el volcado crudo a disco: se validó contra la API en vivo |

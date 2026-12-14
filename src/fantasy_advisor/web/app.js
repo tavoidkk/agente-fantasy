@@ -55,6 +55,9 @@ let radarVisible = 12;
 let serverOffsetMs = 0;
 let navLockUntil = 0;
 const playerDetailCache = new Map();
+let dashboardReady = false;
+let lastEtag = null;
+let progressShown = 0, progressCeiling = 0, progressIndeterminate = false, progressStartedAt = 0, progressTicker = null;
 
 if(window.LineupBoard)LineupBoard.configure({esc,money,number,average,portrait,initials,positionClass,posCode});
 
@@ -127,11 +130,58 @@ function playerById(id){return data?.roster.find(p=>p.id===String(id))}
 function initials(name){return String(name||'').split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase()}
 function portrait(url,name,cls='',clubImage=null){const photo=url?`<img class="${cls}" src="${esc(url)}" alt="Foto de ${esc(name)}" loading="lazy" onload="this.parentElement.querySelector('.portrait-fallback')?.style.setProperty('display','none')" onerror="this.style.display='none';this.parentElement.querySelector('.portrait-fallback')?.style.setProperty('display','grid')">`:'';const crest=clubImage?`<img class="club-crest" src="${esc(clubImage)}" alt="" aria-hidden="true" loading="lazy" onerror="this.remove()">`:'';return photo+crest}
 function showError(message){const banner=$('#error-banner');if(!banner)return;banner.textContent=message;banner.classList.remove('hidden')}
-function setLoadingOverlay(visible,message='Actualizando tu liga…'){
-  const overlay=$('#loading-overlay');if(!overlay)return;
-  $('#loading-message').textContent=message;overlay.classList.toggle('hidden',!visible);
-  overlay.setAttribute('aria-busy',String(visible));document.body.classList.toggle('is-loading',visible);
+function setSyncState(state){
+  const el=$('#sync-state');if(!el)return;
+  el.classList.toggle('syncing',state==='syncing');
+  const text=el.querySelector('span:nth-child(2)');
+  if(text)text.textContent=state==='syncing'?'Actualizando…':'Datos sincronizados';
+  el.setAttribute('title',state==='syncing'?'Actualizando datos en segundo plano':'Datos sincronizados');
 }
+function paintProgress(){
+  const bar=$('#loading-fill'),track=$('#loading-bar');
+  if(!bar)return;
+  bar.style.width=`${Math.max(0,Math.min(100,progressShown)).toFixed(1)}%`;
+  if(track)track.setAttribute('aria-valuenow',String(Math.round(progressShown)));
+  const label=$('#loading-pct');if(label)label.textContent=`${Math.round(progressShown)}%`;
+}
+function startProgressTicker(){
+  if(progressTicker)return;
+  progressTicker=setInterval(()=>{
+    const elapsed=Math.max(0,Math.round((Date.now()-progressStartedAt)/1000));
+    const el=$('#loading-elapsed');if(el)el.textContent=String(elapsed);
+    if(progressIndeterminate)return;
+    // Creep towards a ceiling above the last checkpoint so the bar never looks frozen.
+    const ceiling=Math.min(99,progressCeiling+6);
+    if(progressShown<ceiling){progressShown=Math.min(ceiling,progressShown+Math.max(0.35,(ceiling-progressShown)*0.07));paintProgress()}
+  },350);
+}
+function stopProgressTicker(){if(progressTicker){clearInterval(progressTicker);progressTicker=null}}
+function applyProgress(progress){
+  const overlay=$('#loading-overlay');if(!overlay)return;
+  const pct=progress&&Number.isFinite(progress.pct)?progress.pct:null;
+  const label=progress?.label||'Actualizando tu liga…';
+  const msg=$('#loading-message');if(msg)msg.textContent=label;
+  progressIndeterminate=Boolean(progress?.indeterminate)||pct===null;
+  overlay.classList.toggle('indeterminate',progressIndeterminate);
+  if(pct!==null)progressCeiling=Math.max(progressCeiling,pct);
+  paintProgress();
+}
+function openUpdateOverlay(title,message,progress){
+  const overlay=$('#loading-overlay');if(!overlay)return;
+  const t=$('#loading-title');if(t)t.textContent=title||'Actualizando tu liga';
+  progressShown=0;progressCeiling=0;progressIndeterminate=true;progressStartedAt=Date.now();
+  applyProgress(progress||{label:message||'Preparando los datos…',pct:null,indeterminate:true});
+  if(!overlay.open){try{overlay.showModal()}catch{overlay.setAttribute('open','')}}
+  overlay.setAttribute('aria-busy','true');document.body.classList.add('is-loading');
+  startProgressTicker();
+}
+function closeUpdateOverlay(){
+  stopProgressTicker();
+  const overlay=$('#loading-overlay');if(!overlay)return;
+  overlay.setAttribute('aria-busy','false');document.body.classList.remove('is-loading');
+  if(overlay.open){try{overlay.close()}catch{overlay.removeAttribute('open')}}
+}
+$('#loading-overlay')?.addEventListener('cancel',event=>event.preventDefault());
 function readDashboardCache(){try{const saved=JSON.parse(localStorage.getItem(DASHBOARD_CACHE_KEY)||'null');return saved?.version===5&&saved.data?.schemaVersion===6&&Array.isArray(saved.data?.roster)&&Array.isArray(saved.data?.market)?saved:null}catch{return null}}
 function saveDashboardCache(snapshot){try{localStorage.setItem(DASHBOARD_CACHE_KEY,JSON.stringify({version:5,savedAt:Date.now(),data:snapshot}))}catch(error){console.warn('No se pudo guardar la copia local del panel:',error)}}
 function showCachedDashboard(){
@@ -144,26 +194,72 @@ function showCachedDashboard(){
 
 async function loadDashboard(force=false,background=false){
   if(dashboardLoading)return;dashboardLoading=true;
+  const block=force||!data;
   $('#refresh').classList.add('busy');
-  if(!background)setLoadingOverlay(true,data?'Actualizando tu liga…':'Preparando tu equipo…');
+  if(block)openUpdateOverlay(force?'Actualizando tu liga':'Preparando tu equipo',force?'Vamos a leer tu liga y las fuentes de precios…':'Cargando los datos más recientes…');
+  else setSyncState('syncing');
   try{
     if(force)await fetch('/api/refresh',{method:'POST'});
-    let res=await fetch('/api/dashboard',{cache:'no-store'});let payload=await res.json();
-    while(res.status===202){$('#updated-at').textContent='Consultando liga y fuentes…';$('#loading-message').textContent='Sincronizando plantilla, mercado y precios…';await new Promise(resolve=>setTimeout(resolve,900));res=await fetch('/api/dashboard',{cache:'no-store'});payload=await res.json()}
+    const headers=(!force&&lastEtag)?{'If-None-Match':lastEtag}:{};
+    let res=await fetch('/api/dashboard',{cache:'no-store',headers});
+    if(res.status===202){
+      await waitForDashboard();
+      res=await fetch('/api/dashboard',{cache:'no-store'});
+    }
+    if(res.status===304){if($('#updated-at'))$('#updated-at').textContent=updatedLabel();return}
+    const payload=await res.json();
     if(!res.ok)throw new Error(payload.error||'No se pudieron cargar los datos.');
-    let draft=null;try{const draftRes=await fetch('/api/draft',{cache:'no-store'});if(draftRes.ok)draft=await draftRes.json()}catch{}
-    data=payload;setServerTime(payload);saveDashboardCache(data);activityRows=data.activity||[];activityPage=Number(data.activityLastPage)||0;activityVisible=14;activityHistoryComplete=Boolean(data.activityComplete);activityScanPromise=null;renderDashboard();checkWatchlistAlerts();
-    if(draft.player_ids?.length){$('#formation').value=draft.formation;currentFormation=draft.formation;selectedIds=draft.player_ids.map(id=>id&&playerById(String(id))?String(id):null).slice(0,11);captainId=draft.captain_id&&selectedIds.includes(String(draft.captain_id))?String(draft.captain_id):null;$('#draft-status').textContent=`Guardado ${new Date(draft.updated_at).toLocaleString('es-ES',{dateStyle:'short',timeStyle:'short'})}`;renderBuilder()}
-    else if(!selectedIds.some(Boolean))useRecommended(false);else renderBuilder();
-    void loadAllActivity();
-    $('#error-banner').classList.add('hidden');
-    $('#updated-at').textContent=`Actualizado ${new Date(data.updatedAt).toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})}`;
+    await applyDashboardPayload(payload);
   }catch(error){
     console.error('No se pudo actualizar el panel:',error);
-    showError(data?`No se pudo actualizar. Conservamos los datos guardados: ${error.message||'error de conexión'}`:`No se pudieron cargar los datos de la liga: ${error.message||'comprueba la sesión y vuelve a actualizar.'}`);
+    showError(data?(`No se pudo actualizar. Conservamos los datos guardados: ${error.message||'error de conexión'}`):(`No se pudieron cargar los datos de la liga: ${error.message||'comprueba la sesión y vuelve a actualizar.'}`));
     if(!data){const leagueGrid=$('#league-market-grid'),managerGrid=$('#manager-market-grid');if(leagueGrid)leagueGrid.innerHTML='<div class="empty-state">No se pudieron cargar los datos. Comprueba la sesión y vuelve a actualizar.</div>';if(managerGrid)managerGrid.innerHTML=''}
   }
-  finally{dashboardLoading=false;if(!background)setLoadingOverlay(false);$('#refresh').classList.remove('busy')}
+  finally{dashboardLoading=false;closeUpdateOverlay();setSyncState('idle');$('#refresh').classList.remove('busy')}
+}
+function updatedLabel(){return data?`Actualizado ${new Date(data.updatedAt).toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})}`:'Actualizando información…'}
+async function waitForDashboard(){
+  const deadline=Date.now()+180000;
+  while(Date.now()<deadline){
+    let state=null;
+    try{state=await (await fetch('/api/progress',{cache:'no-store'})).json()}catch{}
+    if(state){if(!state.error)applyProgress(state.progress);if(state.loading===false)return}
+    await new Promise(resolve=>setTimeout(resolve,450));
+  }
+}
+function captureUiState(){
+  return {selectedIds:[...selectedIds],captainId,currentFormation,radarVisible,activityVisible,selectedFixture,scrollY:window.scrollY};
+}
+function applyViewState(state){if(!state)return;radarVisible=state.radarVisible;activityVisible=state.activityVisible;selectedFixture=state.selectedFixture}
+function applyBuilderState(state){
+  if(!state)return;
+  selectedIds=state.selectedIds.map(id=>id&&playerById(id)?id:null);
+  captainId=state.captainId&&selectedIds.includes(state.captainId)?state.captainId:null;
+  currentFormation=state.currentFormation;
+  if($('#formation'))$('#formation').value=currentFormation;
+}
+async function applyDashboardPayload(payload){
+  const firstLoad=!dashboardReady;
+  const ui=firstLoad?null:captureUiState();
+  data=payload;setServerTime(payload);saveDashboardCache(data);
+  lastEtag=payload.etag||null;
+  activityRows=data.activity||[];activityPage=Number(data.activityLastPage)||0;
+  if(firstLoad){activityVisible=14;radarVisible=12}else applyViewState(ui);
+  activityHistoryComplete=Boolean(data.activityComplete);activityScanPromise=null;
+  renderDashboard();checkWatchlistAlerts();
+  if(firstLoad){
+    let draft=null;try{const draftRes=await fetch('/api/draft',{cache:'no-store'});if(draftRes.ok)draft=await draftRes.json()}catch{}
+    if(draft.player_ids?.length){$('#formation').value=draft.formation;currentFormation=draft.formation;selectedIds=draft.player_ids.map(id=>id&&playerById(String(id))?String(id):null).slice(0,11);captainId=draft.captain_id&&selectedIds.includes(String(draft.captain_id))?String(draft.captain_id):null;$('#draft-status').textContent=`Guardado ${new Date(draft.updated_at).toLocaleString('es-ES',{dateStyle:'short',timeStyle:'short'})}`;renderBuilder()}
+    else if(!selectedIds.some(Boolean))useRecommended(false);else renderBuilder();
+    dashboardReady=true;
+  }else{
+    applyBuilderState(ui);
+    renderBuilder();
+    if(ui&&Number.isFinite(ui.scrollY))requestAnimationFrame(()=>window.scrollTo(0,ui.scrollY));
+  }
+  void loadAllActivity();
+  $('#error-banner').classList.add('hidden');
+  if($('#updated-at'))$('#updated-at').textContent=updatedLabel();
 }
 
 function renderDashboard(){
@@ -673,8 +769,8 @@ $('#fixture-metric').addEventListener('change',renderFixtures);
 let searchTimer;
 $('#global-search')?.addEventListener('input',event=>{clearTimeout(searchTimer);const query=event.target.value.trim(),panel=$('#global-results');panel.hidden=true;if(query.length<2)return;searchTimer=setTimeout(async()=>{try{const response=await fetch(`/api/search?q=${encodeURIComponent(query)}`),result=await response.json();if($('#global-search').value.trim()!==query)return;panel.innerHTML=(result.items||[]).map((item,index)=>`<button type="button" data-search-index="${index}"><b>${esc(item.name)}</b><small>${esc(item.detail)}</small></button>`).join('')||'<span class="search-empty">Sin resultados</span>';panel.hidden=false;panel.querySelectorAll('[data-search-index]').forEach(button=>button.addEventListener('click',()=>{const item=result.items[Number(button.dataset.searchIndex)];panel.hidden=true;$('#global-search').value='';if(item.type==='player')openPlayer(item.id);else if(item.type==='manager'){location.hash='#rivales';openManagerModal(item.id)}else{location.hash='#mercado';$('#market-search').value=item.name;renderMarket()}}))}catch{panel.hidden=true}},180)});
 document.addEventListener('click',event=>{if(!event.target.closest('.global-search'))$('#global-results').hidden=true});
-setInterval(()=>{if(document.visibilityState==='visible'&&!dashboardLoading)loadDashboard(true,true)},5*60*1000);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&data&&serverNow()-Date.parse(data.updatedAt)>5*60*1000)loadDashboard(true,true)});
+setInterval(()=>{if(document.visibilityState==='visible'&&!dashboardLoading)loadDashboard(false,true)},60*1000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&data&&serverNow()-Date.parse(data.updatedAt)>5*60*1000)loadDashboard(false,true)});
 function navEntries(){return [...document.querySelectorAll('.nav-item[href^="#"]')].map(item=>({item,section:document.getElementById(item.getAttribute('href').slice(1))})).filter(entry=>entry.section)}
 function syncSidebarToScroll(){
   if(Date.now()<navLockUntil)return;
