@@ -14,6 +14,7 @@ Tokens: Windows Credential Manager mediante `keyring`. Nunca se escriben en SQLi
 - Posibles alineaciones: páginas del índice y de equipos con probabilidad de titularidad, lesión, sanción y disponibilidad.
 - `robots.txt` se consulta y respeta. El cliente limita el tamaño de respuesta, separa solicitudes por al menos 1,2 segundos y reintenta 429 respetando `Retry-After`.
 - Se aplica una caché local de 30 minutos. El sitio no proporciona un histórico ilimitado en esta tabla; se conservan ventanas hasta 30 días y se guardan observaciones locales desde el primer uso.
+- Los nombres abreviados se vinculan solo cuando existe una única coincidencia segura. Las tarjetas del mercado sin variación diaria verificable se ocultan y se cuentan como incompletas; los datos completos siguen disponibles para otros análisis.
 
 ## Comparación de importes de actividad
 
