@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
 import threading
 import time
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -16,38 +17,64 @@ from urllib.parse import parse_qs, urlparse
 from . import storage
 from . import auth
 from .advisor import build_report
+from .clubs import club_slug as _club_slug
 from .decisions import bid_guidance, league_premiums, manager_purchase_cost, purchase_cost
+from .formatting import format_countdown, seconds_until
+from .radar import (GROUP_LABELS as RADAR_GROUP_LABELS, clause_advice, radar_action,
+                    radar_group, radar_sort_key, radar_why)
 from .cli import _sync_lineups, _sync_prices
-from .matching import canonical_player_name, find_match, normalize
+from .matching import canonical_player_name, find_futbolfantasy_match, find_match, normalize
 from .sources.laliga import LaligaClient, league_id_and_team_id
 from .sources.futbolfantasy import fetch_player_daily_prices
+from .trends import price_trend
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 POSITION_NAMES = {1: "Portero", 2: "Defensa", 3: "Medio", 4: "Delantero", 5: "Entrenador"}
 POSITION_SHORT = {"Portero": "POR", "Defensa": "DEF", "Medio": "MED", "Delantero": "DEL", "Entrenador": "ENT"}
 _dashboard_lock = threading.Lock()
-_dashboard_state: dict = {"loading": False, "data": None, "error": None}
+_dashboard_state: dict = {"loading": False, "data": None, "error": None, "refreshedAt": 0.0}
 _dashboard_context: dict = {}
 _club_catalog_cache: dict[str, tuple[float, dict[str, str], dict[str, str]]] = {}
 _pending_auth: dict[str, tuple[str, str, float]] = {}
+# F0: cheap, in-memory diagnostics. Never exposed outside localhost.
+_diagnostics: dict = {
+    "timingsMs": {}, "lastRefreshSeconds": None, "lastRefreshAt": None,
+    "refreshCount": 0, "errorCount": 0, "snapshotServed": 0, "notModified": 0,
+}
+_AUTO_REFRESH_SECONDS = 300
+DASHBOARD_SCHEMA_VERSION = 6
+
+
+def _payload_etag(payload: dict) -> str:
+    """Stable ETag for a dashboard snapshot (shape/version changes invalidate it)."""
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return f'W/"{hashlib.sha256(raw).hexdigest()[:16]}"'
+
+
+def _kickoff_datetime(value):
+    """Tolerate FF kickoff strings and epoch values; never invent a date."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    if " " in candidate and "T" not in candidate:
+        candidate = candidate.replace(" ", "T", 1)
+    try:
+        result = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result
 
 
 def _fixture_club_slug(name: str) -> str:
-    aliases = {"rayo": "rayo-vallecano", "rayo vallecano": "rayo-vallecano",
-               "atletico de madrid": "atletico", "atletico": "atletico",
-               "real betis": "betis", "real club deportivo espanyol": "espanyol",
-               "rcd espanyol": "espanyol", "espanyol de barcelona": "espanyol",
-               "malaga cf": "malaga", "malaga club de futbol": "malaga",
-               "fc barcelona": "barcelona", "getafe cf": "getafe",
-               "villarreal cf": "villarreal", "elche cf": "elche",
-               "c a osasuna": "osasuna", "ca osasuna": "osasuna",
-               "r racing club": "racing", "racing club": "racing",
-               "valencia cf": "valencia", "levante ud": "levante",
-               "sevilla fc": "sevilla", "rc deportivo": "deportivo",
-               "deportivo alaves": "alaves", "athletic club": "athletic",
-               "real sociedad": "real-sociedad", "real madrid": "real-madrid"}
-    name = normalize(name)
-    return aliases.get(name, name.replace(" ", "-"))
+    return _club_slug(name)
 
 
 def _fixture_data(rows: list[dict], probable: list[dict], catalog: list[dict],
@@ -71,8 +98,10 @@ def _fixture_data(rows: list[dict], probable: list[dict], catalog: list[dict],
         else:
             master = find_match(row.get("name") or "", [
                 {**item, "name": _name(item), "normalized_name": normalize(_name(item))}
-                for item in by_team.get(club_slug, [])]) or {}
-        ff = find_match(row.get("name") or "", ff_players or [])
+                for item in by_team.get(club_slug, [])],
+                club=club_slug, position=row.get("position")) or {}
+        ff = find_futbolfantasy_match(row.get("name") or "", ff_players or [],
+                                      club=club_slug, position=row.get("position"))
         week_points = [p for p in (master.get("weekPoints") or [])
                        if isinstance(p, dict) and str(p.get("weekNumber", "")).isdigit()]
         latest = max(week_points, key=lambda p: int(p["weekNumber"])) if week_points else None
@@ -117,11 +146,16 @@ def _fixture_data(rows: list[dict], probable: list[dict], catalog: list[dict],
         return xi, bench, complete
 
     fixtures = []
+    now = datetime.now(timezone.utc)
     for row in rows:
         match_id = str(row["match_id"])
         home, home_bench, home_complete = side(_fixture_club_slug(row["home"]), match_id)
         away, away_bench, away_complete = side(_fixture_club_slug(row["away"]), match_id)
+        kickoff_at = _kickoff_datetime(row["kickoff"])
         fixtures.append({"matchId": match_id, "kickoff": row["kickoff"],
+                         "kickoffAt": kickoff_at.isoformat() if kickoff_at else None,
+                         "kickoffCountdown": format_countdown(
+                             kickoff_at, now, expired="Comenzado", invalid="Sin hora confirmada"),
                          "home": row["home"], "away": row["away"],
                          "homeBadge": row["home_badge"], "awayBadge": row["away_badge"],
                          "homeXI": home, "awayXI": away,
@@ -145,6 +179,86 @@ def _manager_activity_ids(team: dict | None) -> set[str]:
         team.get("id"), team.get("managerId"), manager.get("id"),
         manager.get("managerId"), manager.get("userId"),
     ) if value is not None and str(value).strip()}
+
+
+# LALIGA never publishes a rival's cash: the endpoint /teams/{id}/money only
+# answers for the authenticated team (HTTP 403 for anyone else) and teamMoney is
+# null in every list. The money is therefore rebuilt from the activity feed,
+# with the same code map the reference app uses: purchases (1/31/32) debit the
+# buyer and credit the seller when a second manager is involved; sales to LaLiga
+# (33) and weekly prizes (6) are income. The rest move no money.
+_ACTIVITY_MONEY_KINDS = {
+    1: "compra", 31: "compra", 32: "clausula", 33: "venta",
+    4: "blindaje", 6: "premio", 7: "alineacion", 9: "entra",
+}
+LEAGUE_START_BALANCE = 100_000_000  # every manager starts with 100 M
+DAILY_REWARD = 100_000  # estimated daily login reward
+
+
+def _money_flows(activity_rows) -> dict[str, int]:
+    """Net cash movement per activity actor, rebuilt from the league feed."""
+    flows: dict[str, int] = {}
+    for row in activity_rows if isinstance(activity_rows, list) else []:
+        kind = _ACTIVITY_MONEY_KINDS.get(row.get("type"))
+        amount = row.get("amount") or 0
+        if kind is None or not amount:
+            continue
+        actor = str(row.get("managerId") or "")
+        counterpart = str(row.get("otherManagerId") or "")
+        if kind in ("compra", "clausula"):
+            if actor:
+                flows[actor] = flows.get(actor, 0) - amount
+            if counterpart and counterpart != actor:
+                flows[counterpart] = flows.get(counterpart, 0) + amount
+        elif actor:
+            flows[actor] = flows.get(actor, 0) + amount
+    return flows
+
+
+def _clause_raise_cost(team: dict) -> int:
+    """Cash a manager likely spent raising clauses, from the squad it holds now.
+
+    LALIGA hands every signed player an automatic clause of roughly 5/3 of his
+    value; raising it costs half of the increase. Raises on players already sold
+    cannot be recovered from the current squad, so this is a lower bound.
+    """
+    total = 0.0
+    rows = team.get("players") if isinstance(team, dict) else None
+    for owned in _unique_owned_players(rows):
+        master = owned.get("playerMaster") or {}
+        clause = _integer(owned.get("buyoutClause"))
+        value = _integer(master.get("marketValue"))
+        if clause is None or not value:
+            continue
+        floor = max(round(value * 5 / 3), 1_000_000)
+        if clause > floor:
+            total += (clause - floor) / 2
+    return int(total)
+
+
+def _daily_rewards(activity_dates, observed_at: str) -> int:
+    """Estimate the daily rewards collected since the league's first activity."""
+    parsed = []
+    for raw in activity_dates if isinstance(activity_dates, list) else []:
+        try:
+            parsed.append(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+        except (TypeError, ValueError):
+            continue
+    if not parsed:
+        return 0
+    try:
+        end = datetime.fromisoformat(str(observed_at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        end = datetime.now(timezone.utc)
+    return DAILY_REWARD * max(0, (end - min(parsed)).days)
+
+
+def _money_estimate(team: dict, flows: dict[str, int], rewards: int) -> dict:
+    """Reconstructed balance for one manager from the activity feed."""
+    net = sum(flows.get(actor, 0) for actor in _manager_activity_ids(team))
+    raises = _clause_raise_cost(team)
+    return {"net": net, "raises": raises, "rewards": rewards,
+            "estimate": LEAGUE_START_BALANCE + net + rewards - raises}
 
 
 def _manager_key(team: dict) -> str:
@@ -350,6 +464,14 @@ def _ff_daily_change(player: dict | None):
     return current - previous if current is not None and previous is not None else None
 
 
+def _market_rows_with_daily_change(rows: list[dict]) -> list[dict]:
+    return [
+        row for row in rows
+        if isinstance(row.get("dailyChange"), (int, float))
+        and not isinstance(row.get("dailyChange"), bool)
+    ]
+
+
 def _ff_display_name(player: dict | None) -> str | None:
     if not player:
         return None
@@ -500,7 +622,10 @@ def _player_detail(master_id: str, requested_manager_id: str | None = None) -> d
     transactions.sort(key=lambda row: str(row.get("date") or ""), reverse=True)
     known_amounts = sorted(row["amount"] for row in transactions if row["amount"] and row["type"] in (1, 31))
     ff_players = storage.latest_ff_players()
-    ff = find_match(_name(master), ff_players)
+    detail_club = _fixture_club_slug(_club_name(master, club_names))
+    detail_position = POSITION_NAMES.get(master.get("positionId"), "Desconocida")
+    ff = find_futbolfantasy_match(_name(master), ff_players,
+                                  club=detail_club, position=detail_position)
     history = storage.price_history(ff["player_id"], 120) if ff else []
     official_history = storage.player_daily_prices(ff["player_id"], 31) if ff else []
     source_history = []
@@ -616,7 +741,8 @@ def _player_detail(master_id: str, requested_manager_id: str | None = None) -> d
         "ff": {"name": _ff_display_name(ff), "playerId": ff.get("player_id"),
                "value": ff_value, "trend7d": ff.get("pct_7d"),
                "dailyChange": _ff_daily_change(ff), "dailyPct": ff.get("pct_1d"),
-               "observedAt": ff.get("fetched_at")} if ff else None,
+               "observedAt": ff.get("fetched_at"),
+               "priceTrend": price_trend(ff)} if ff else None,
         "history": history, "ffHistory": source_history, "priceDays": price_days,
         "priceStats30d": price_stats,
         "priceHistoryCachedAt": storage.player_daily_prices_fetched_at(ff["player_id"]) if ff else None,
@@ -681,6 +807,40 @@ def _activity_rows(client: LaligaClient, league_id: str, manager_by_id: dict[str
 
 
 def dashboard_data() -> dict:
+    global _dashboard_context, _diagnostics
+    run_started = datetime.now(timezone.utc).isoformat()
+    run_id = storage.start_sync_run("dashboard", run_started)
+    clock = time.perf_counter()
+    last_mark = clock
+    timings: dict[str, float] = {}
+
+    def stage(name: str) -> None:
+        nonlocal last_mark
+        now = time.perf_counter()
+        timings[name] = round((now - last_mark) * 1000, 1)
+        last_mark = now
+
+    def total_ms() -> float:
+        return round((time.perf_counter() - clock) * 1000, 1)
+
+    try:
+        result = _dashboard_data_impl(stage, timings, run_started)
+    except Exception:
+        timings["total"] = total_ms()
+        storage.finish_sync_run(run_id, datetime.now(timezone.utc).isoformat(),
+                                "error", f"{timings['total']} ms · no se pudo construir el snapshot")
+        raise
+    else:
+        timings["total"] = total_ms()
+        storage.finish_sync_run(run_id, datetime.now(timezone.utc).isoformat(), "ok",
+                                f"{timings['total']} ms")
+        return result
+    finally:
+        with _dashboard_lock:
+            _diagnostics["timingsMs"] = timings
+
+
+def _dashboard_data_impl(stage, timings: dict, run_started: str) -> dict:
     global _dashboard_context
     client = LaligaClient()
     selected = storage.get_setting("selected_league_id")
@@ -690,10 +850,12 @@ def dashboard_data() -> dict:
     league_id, team_id = league_id_and_team_id(leagues, selected)
     league = next(row for row in leagues if str(row.get("id")) == league_id)
     team = client.team(league_id, team_id)
+    stage("sesion")
     _sync_prices()
     _sync_lineups()
     ff_players = storage.latest_ff_players()
     probable = storage.latest_ff_lineups()
+    stage("sincronizacion")
     market = _unwrap_list(client.market(league_id))
     report = build_report(team, ff_players, probable, market)
     # Team and market payloads often omit the portrait URL. The full player
@@ -723,13 +885,17 @@ def dashboard_data() -> dict:
         position = _position_name(master.get("positionId"))
         if position == "Desconocida":
             continue
-        ff = find_match(_name(master), ff_players)
-        lineup_info = find_match(_name(master), probable)
+        club = _club_name(master, club_names)
+        club_slug = _fixture_club_slug(club)
+        ff = find_futbolfantasy_match(_name(master), ff_players,
+                                      club=club_slug, position=position)
+        lineup_info = find_match(_name(master), probable,
+                                 club=club_slug, position=position)
         roster.append({
             "id": str(owned.get("id") or master.get("id")),
             "masterId": str(master.get("id") or ""),
             "name": _name(master), "position": position,
-            "club": _club_name(master, club_names),
+            "club": club,
             "clubImage": _club_image(master, club_images),
             "value": _integer(master.get("marketValue")), "points": _integer(master.get("points")),
             "averagePoints": _decimal(master.get("averagePoints")), "status": master.get("playerStatus"),
@@ -740,7 +906,9 @@ def dashboard_data() -> dict:
             "ffValue": ff.get("current_value") if ff else None,
             "trend7d": ff.get("pct_7d") if ff else None,
             "dailyChange": _ff_daily_change(ff), "dailyPct": ff.get("pct_1d") if ff else None,
+            "priceTrend": price_trend(ff),
         })
+    stage("plantilla")
 
     # Persist the activity independently of how many rows the browser displays.
     raw_activity = []
@@ -773,15 +941,24 @@ def dashboard_data() -> dict:
     master_to_ff = {}
     for master_id in traded_ids:
         master = player_by_id.get(master_id)
-        ff = find_match(_name(master), ff_players) if master else None
+        if not master:
+            continue
+        traded_club = _fixture_club_slug(_club_name(master, club_names))
+        traded_position = _position_name(master.get("positionId"))
+        ff = find_futbolfantasy_match(_name(master), ff_players,
+                                      club=traded_club, position=traded_position)
         if ff:
             master_to_ff[master_id] = str(ff["player_id"])
     storage.seed_league_values_from_ff(league_id, master_to_ff)
+    stage("actividad")
     own_team_row = next((row for row in teams
                          if isinstance(row, dict) and str(row.get("id")) == own_id), {})
     own_manager = own_team_row.get("manager") or team.get("manager") or {}
     own_manager_id = str(own_manager.get("id") or own_team_row.get("managerId") or team.get("managerId") or "")
     own_manager_name = str(own_manager.get("managerName") or own_manager.get("name") or "")
+    storage.save_profile("default", own_manager_id or None, own_manager_name or None,
+                         league_id, league.get("leagueName") or league.get("name"),
+                         run_started)
     # Activity user IDs may refer to the manager or to their team, depending on
     # which version of the unofficial API produced the event.
     own_manager_ids = sorted({value for value in (
@@ -791,6 +968,12 @@ def dashboard_data() -> dict:
     own_id_set = set(own_manager_ids)
     for player in roster:
         player["purchase"] = purchase_cost(league_id, player["masterId"], own_id_set)
+    money_flows = _money_flows(activity_rows)
+    league_rewards = _daily_rewards([row.get("date") for row in activity_rows], observed_at)
+    own_money = _money_estimate(own_team_row or team, money_flows, league_rewards)
+    own_exact_balance = _integer(team.get("teamMoney"))
+    money_margin = (abs(own_money["estimate"] - own_exact_balance)
+                    if own_exact_balance is not None else None)
     rivals = []
     rival_players = []
     manager_rosters = {}
@@ -800,11 +983,14 @@ def dashboard_data() -> dict:
         manager_name = manager.get("managerName") or rival.get("name") or "Manager"
         if str(rival.get("id")) == own_id:
             continue
+        rival_money = _money_estimate(rival, money_flows, league_rewards)
         rivals.append({
             "managerId": manager_id, "name": manager_name,
             "teamValue": _integer(rival.get("teamValue")), "teamPoints": _integer(rival.get("teamPoints")),
             "position": rival.get("position"), "players": len(_unique_owned_players(rival.get("players"))),
-            "balance": rival.get("teamMoney"),
+            "balance": rival_money["estimate"], "balanceNet": rival_money["net"],
+            "balanceRaises": rival_money["raises"], "balanceSource": "estimado",
+            "balanceMargin": money_margin,
         })
         manager_rosters[manager_id] = []
         for owned in _unique_owned_players(rival.get("players")):
@@ -812,12 +998,16 @@ def dashboard_data() -> dict:
             position = _position_name(master.get("positionId"))
             if position == "Desconocida":
                 continue
-            ff = find_match(_name(master), ff_players)
-            lineup_info = find_match(_name(master), probable)
+            club = _club_name(master, club_names)
+            club_slug = _fixture_club_slug(club)
+            ff = find_futbolfantasy_match(_name(master), ff_players,
+                                          club=club_slug, position=position)
+            lineup_info = find_match(_name(master), probable,
+                                     club=club_slug, position=position)
             manager_rosters[manager_id].append({
                 "id": str(owned.get("id") or master.get("id") or ""),
                 "masterId": str(master.get("id") or ""), "name": _name(master),
-                "position": position, "club": _club_name(master, club_names),
+                "position": position, "club": club,
                 "image": image_for(master), "clubImage": _club_image(master, club_images),
                 "value": _integer(master.get("marketValue")),
                 "points": _integer(master.get("points")),
@@ -826,6 +1016,7 @@ def dashboard_data() -> dict:
                 "dailyChange": _ff_daily_change(ff),
                 "dailyPct": ff.get("pct_1d") if ff else None,
                 "trend7d": ff.get("pct_7d") if ff else None,
+                "priceTrend": price_trend(ff),
                 "buyoutClause": _integer(owned.get("buyoutClause")),
                 "clauseLockedUntil": owned.get("buyoutClauseLockedEndTime"),
                 "shielded": bool(owned.get("isShielded")),
@@ -865,7 +1056,7 @@ def dashboard_data() -> dict:
                 "probability": lineup_info.get("probability") if lineup_info else None,
                 "available": lineup_info.get("available", True) if lineup_info else None,
                 "ffValue": ff_value, "dailyChange": daily_change, "dailyPct": daily_pct,
-                "trend7d": trend7d, "buyoutClause": clause,
+                "trend7d": trend7d, "priceTrend": price_trend(ff), "buyoutClause": clause,
                 "clauseLockedUntil": lock_until, "shielded": bool(owned.get("isShielded")),
                 "premiumAmount": premium_amount, "premiumPct": premium_pct,
                 "clauseActionable": bool(clause is not None and balance is not None and clause <= balance
@@ -878,7 +1069,10 @@ def dashboard_data() -> dict:
     rivals.append({"managerId": own_manager_key, "name": own_manager_name or team.get("name") or "Mi equipo",
                    "isOwn": True, "teamValue": _integer(team.get("teamValue")), "teamPoints": _integer(team.get("teamPoints")),
                    "position": own_team_row.get("position") or team.get("position"),
-                   "players": len(roster), "balance": team.get("teamMoney"), "roster": roster})
+                   "players": len(roster), "balance": team.get("teamMoney"), "roster": roster,
+                   "balanceEstimate": own_money["estimate"], "balanceNet": own_money["net"],
+                   "balanceRaises": own_money["raises"], "balanceSource": "exacto",
+                   "balanceMargin": money_margin})
     manager_rosters[own_manager_key] = roster
 
     # Approximate each roster's daily market movement from the observed FF price
@@ -933,6 +1127,9 @@ def dashboard_data() -> dict:
             (player["rising"], "Valor al alza"), (productive, "Media de puntos alta en la liga"),
             (player["probability"] is not None and player["probability"] >= 70, "Probabilidad de titularidad alta"),
         ) if condition]
+        trend = player.get("priceTrend") or {}
+        if trend.get("phase") in ("frenando", "acelerando") and trend.get("label"):
+            player["signals"].append(str(trend["label"]))
         player["recommendation"] = (
             "Recomendable" if player["signals"] and player["clauseActionable"]
             and player["value"] is not None and player["buyoutClause"] <= player["value"]
@@ -944,10 +1141,19 @@ def dashboard_data() -> dict:
             "Tiene señales deportivas o de valor, pero la cláusula, el bloqueo o los datos disponibles no permiten recomendar el pago ahora."
             if player["signals"] else "Sin tendencia positiva, rendimiento relativo o titularidad suficiente para priorizarlo."
         )
-        if player["signals"] and player["buyoutClause"] is not None and player["buyoutClause"] > 0:
+        player["clauseCountdown"] = format_countdown(
+            player["clauseLockedUntil"], observed_at,
+            expired="Disponible ahora", invalid="Sin fecha publicada")
+        group = radar_group(player, observed_at)
+        player["radarGroup"] = group
+        player["radarGroupLabel"] = RADAR_GROUP_LABELS[group]
+        player["radarAction"] = radar_action(player, observed_at)
+        player["radarWhy"] = radar_why(player)
+        player["buyAdvice"] = clause_advice(player, observed_at)
+        if player["buyoutClause"] is not None and player["buyoutClause"] > 0:
             radar.append(player)
-    radar.sort(key=lambda p: (p["recommendation"] == "Recomendable", len(p["signals"]),
-                             p["averagePoints"] or 0, p["dailyChange"] or 0), reverse=True)
+    radar.sort(key=lambda p: radar_sort_key(p, observed_at))
+    stage("rivales")
 
     own_player_rows = [p for p in roster if p["position"] != "Entrenador"]
     own_averages = sorted(p["averagePoints"] for p in own_player_rows if p["averagePoints"] is not None)
@@ -971,9 +1177,13 @@ def dashboard_data() -> dict:
     market_rows = []
     for listing in market:
         master = listing.get("playerMaster") or {}
-        ff = find_match(_name(master), ff_players)
-        lineup_info = find_match(_name(master), probable)
         club = _club_name(master, club_names)
+        club_slug = _fixture_club_slug(club)
+        position = _position_name(master.get("positionId"))
+        ff = find_futbolfantasy_match(_name(master), ff_players,
+                                      club=club_slug, position=position)
+        lineup_info = find_match(_name(master), probable,
+                                 club=club_slug, position=position)
         market_rows.append({
             "id": str(listing.get("id")), "masterId": str(master.get("id") or ""), "name": _name(master),
             "position": _position_name(master.get("positionId")),
@@ -987,14 +1197,82 @@ def dashboard_data() -> dict:
             "bids": listing.get("numberOfBids"), "offers": listing.get("numberOfOffers"),
             "trend7d": ff.get("pct_7d") if ff else None, "ffValue": ff.get("current_value") if ff else None,
             "dailyChange": _ff_daily_change(ff), "dailyPct": ff.get("pct_1d") if ff else None,
+            "priceTrend": price_trend(ff),
             "status": master.get("playerStatus"),
             "owner": (((listing.get("sellerTeam") or {}).get("manager") or {}).get("managerName")
                       if listing.get("discr") == "marketPlayerTeam" else None),
+            "sellerTeamId": (str((listing.get("sellerTeam") or {}).get("id"))
+                             if (listing.get("sellerTeam") or {}).get("id") is not None else None),
+            "expiresAt": listing.get("expirationDate"),
             "listingType": listing.get("discr"),
             "buyoutClause": _integer(((listing.get("playerTeam") or {}).get("buyoutClause"))),
             "clauseLockedUntil": (listing.get("playerTeam") or {}).get("buyoutClauseLockedEndTime"),
             "shielded": bool((listing.get("playerTeam") or {}).get("isShielded")),
         })
+    # Preferred source: the API publishes `expirationDate` on every listing.
+    # The first-seen 24 h window stays only as a fallback for payloads without it.
+    first_seen = storage.track_market_listings(league_id, market_rows, run_started)
+    for row in market_rows:
+        row["firstSeenAt"] = first_seen.get(row["id"])
+        expires_at = row.get("expiresAt")
+        if expires_at:
+            row["listingAgeSeconds"] = None
+            remaining = seconds_until(expires_at, run_started)
+            row["listingIn24h"] = remaining is not None and 0 < remaining <= 86400
+            row["listingCountdown"] = format_countdown(
+                expires_at, run_started,
+                expired="Anuncio caducado", invalid="Sin caducidad publicada")
+        elif row["firstSeenAt"]:
+            try:
+                seen = datetime.fromisoformat(str(row["firstSeenAt"]).replace("Z", "+00:00"))
+                if seen.tzinfo is None:
+                    seen = seen.replace(tzinfo=timezone.utc)
+                row["listingAgeSeconds"] = seconds_until(run_started, seen)
+            except (TypeError, ValueError):
+                row["listingAgeSeconds"] = None
+            row["listingIn24h"] = (row["listingAgeSeconds"] is not None
+                                   and row["listingAgeSeconds"] <= 86400)
+            row["listingCountdown"] = format_countdown(
+                seen + timedelta(hours=24), run_started,
+                expired="Más de 24 h detectado", invalid="Sin dato")
+        else:
+            row["listingAgeSeconds"] = None
+            row["listingIn24h"] = False
+            row["listingCountdown"] = "Sin dato"
+        row["clauseCountdown"] = format_countdown(
+            row["clauseLockedUntil"], run_started,
+            expired="Disponible ahora", invalid="Sin fecha publicada")
+        offer_count = _integer(row.get("offers")) or 0
+        bid_count = _integer(row.get("bids")) or 0
+        row["offerCount"] = offer_count
+        row["bidCount"] = bid_count
+        row["hasOffers"] = offer_count > 0
+        # Only my own listings can receive offers. The API publishes the number of
+        # offers but not their amount: compare the price I published (`salePrice`)
+        # with the player's league value and recommend selling only when it is higher.
+        row["isOwnListing"] = bool(own_id and row.get("sellerTeamId") == str(own_id))
+        if offer_count and row["isOwnListing"]:
+            asking = _integer(row.get("asking"))
+            value = _integer(row.get("value"))
+            premium = asking - value if asking is not None and value is not None else None
+            row["offerPremium"] = premium
+            row["offerPremiumPct"] = (round(premium / value * 100, 1)
+                                      if premium is not None and value else None)
+            if premium is not None and premium > 0:
+                row["offerAdvice"] = "Vender"
+                row["offerReason"] = (
+                    "El precio ofrecido en tu anuncio supera el valor de liga del jugador: "
+                    "vender deja beneficio inmediato.")
+            else:
+                row["offerAdvice"] = "No vender"
+                row["offerReason"] = (
+                    "El precio ofrecido no supera el valor de liga del jugador: "
+                    "no compensa vender ahora.")
+        else:
+            row["offerAdvice"] = None
+            row["offerReason"] = None
+            row["offerPremium"] = None
+            row["offerPremiumPct"] = None
     affordability = _integer(team.get("teamMoney"))
     missing = report.get("lineup", {}).get("missing") if report.get("lineup") else {}
     missing_position = next(iter(missing), None)
@@ -1005,6 +1283,33 @@ def dashboard_data() -> dict:
         row["recommendedBidTarget"] = guidance.get("target")
         row["recommendedBidFloor"] = guidance["floor"] if guidance["recommended"] else None
         row["recommendedBidCeiling"] = guidance["ceiling"] if guidance["recommended"] else None
+    # Keep every listing visible: a missing FF daily change is a data gap, not
+    # a reason to hide a real sale. The old helper stays for its regression test.
+    market_display_rows = market_rows
+    market_missing_daily_change = len(_market_rows_with_daily_change(market_rows))
+    offer_inbox = sorted(
+        (row for row in market_rows if row["hasOffers"] and row["isOwnListing"]),
+        key=lambda row: (row["offerAdvice"] != "Vender",
+                         -(row["offerPremium"] or 0),
+                         row["asking"] if row["asking"] is not None else 0),
+    )[:30]
+    # The radar used to cut at 40 straight through group A, so players still
+    # locked (B/C) never appeared. Keep every group with a visible cap instead.
+    radar_limits = {"A": 60, "B": 45, "C": 45, "D": 0}
+    radar_group_counts = {key: 0 for key in radar_limits}
+    radar_visible = []
+    for player in radar:
+        group = player.get("radarGroup", "D")
+        if radar_group_counts.get(group, 0) >= radar_limits[group]:
+            continue
+        radar_group_counts[group] += 1
+        radar_visible.append(player)
+
+    fixtures = _fixture_data(storage.latest_ff_fixtures(), probable, player_catalog, ff_players, club_names)
+    fixtures.sort(key=lambda match: match["kickoffAt"] or "9999")
+    upcoming = [match for match in fixtures
+                if match["kickoffAt"] and match["kickoffAt"] >= observed_at][:12]
+    stage("mercado")
     with _dashboard_lock:
         _dashboard_context = {
             "selected": selected, "loaded_at": time.monotonic(), "league_id": league_id,
@@ -1014,7 +1319,11 @@ def dashboard_data() -> dict:
             "club_names": club_names,
         }
     return {
+        "schemaVersion": DASHBOARD_SCHEMA_VERSION,
+        "leagueId": league_id,
         "league": league.get("leagueName") or league.get("name") or "Mi liga",
+        "serverTime": run_started,
+        "serverTimeMs": time.time() * 1000,
         "ownManagerId": own_manager_id,
         "ownManagerIds": own_manager_ids,
         "ownManagerName": own_manager_name,
@@ -1025,41 +1334,69 @@ def dashboard_data() -> dict:
         "leaguePremiums": premiums,
         "teamPoints": team.get("teamPoints"), "teamPosition": own_team_row.get("position") or team.get("position"),
         "fixturePoints": own_team_row.get("fixturePoints"), "roster": roster, "rivals": rivals,
-        "fixtures": _fixture_data(storage.latest_ff_fixtures(), probable, player_catalog, ff_players, club_names),
+        "fixtures": fixtures,
+        "nextFixtures": upcoming,
         "latestWeeks": sorted(latest_weeks),
         "managerRosters": manager_rosters,
         "teamPriceMovement": {"dailyChange": own_price_change, "dailyPct": own_price_pct,
                               "source": own_price_source,
                               "pricedPlayers": len(own_priced),
                               "eligiblePlayers": sum(p["position"] != "Entrenador" for p in roster)},
-        "market": market_rows, "activity": activity_rows,
-        "clauseRadar": radar[:40], "sellRecommendations": sell_recommendations[:20],
+        "market": market_rows, "marketDisplay": market_display_rows,
+        "marketMissingDailyChange": market_missing_daily_change,
+        "offerInbox": offer_inbox,
+        "activity": activity_rows,
+        "clauseRadar": radar_visible, "radarGroupCounts": radar_group_counts,
+        "sellRecommendations": sell_recommendations[:20],
+        "radarGroupLabels": RADAR_GROUP_LABELS,
         "activityCount": len(activity_rows), "activityComplete": activity_complete,
         "activityLastPage": activity_last_page,
         "activityObservedCount": len(raw_activity),
         "report": report,
+        "rivalMoney": {
+            "method": "actividad", "base": LEAGUE_START_BALANCE,
+            "dailyReward": DAILY_REWARD, "rewards": league_rewards,
+            "ownExact": own_exact_balance, "ownEstimate": own_money["estimate"],
+            "margin": money_margin, "complete": activity_complete,
+            "caveat": ("Saldo reconstruido desde la actividad. No incluye subidas de "
+                       "cláusula de jugadores ya vendidos ni recompensas diarias exactas."),
+        },
         "sources": {"pricesAt": storage.latest_price_sync(), "lineupsAt": storage.latest_lineup_sync()},
     }
 
 
 def _refresh_dashboard_worker():
+    global _diagnostics
+    started_at = datetime.now(timezone.utc).isoformat()
+    started_clock = time.monotonic()
     try:
         result = dashboard_data()
+        result["etag"] = _payload_etag(result)
+        selected = str(result.get("leagueId") or storage.get_setting("selected_league_id") or "default")
+        storage.save_dashboard_snapshot(selected, "default", result, result["etag"])
         with _dashboard_lock:
-            _dashboard_state.update(loading=False, data=result, error=None)
+            _dashboard_state.update(loading=False, data=result, error=None,
+                                    refreshedAt=time.monotonic())
+            _diagnostics["lastRefreshSeconds"] = round(time.monotonic() - started_clock, 2)
+            _diagnostics["lastRefreshAt"] = started_at
+            _diagnostics["refreshCount"] += 1
     except Exception:
         with _dashboard_lock:
             _dashboard_state.update(loading=False, data=None,
                                     error="No se pudieron cargar los datos. Revisa Cuenta y liga y vuelve a actualizar.")
+            _diagnostics["errorCount"] += 1
+            _diagnostics["lastRefreshSeconds"] = round(time.monotonic() - started_clock, 2)
+            _diagnostics["lastRefreshAt"] = started_at
 
 
 def _start_dashboard_refresh(force: bool = False):
     with _dashboard_lock:
         if _dashboard_state["loading"]:
             return
-        if not force and _dashboard_state["data"]:
+        fresh = time.monotonic() - _dashboard_state.get("refreshedAt", 0) < _AUTO_REFRESH_SECONDS
+        if not force and _dashboard_state["data"] and fresh:
             return
-        _dashboard_state.update(loading=True, data=None, error=None)
+        _dashboard_state.update(loading=True, error=None)
         threading.Thread(target=_refresh_dashboard_worker, daemon=True).start()
 
 
@@ -1069,17 +1406,28 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, _format, *args):
         return
 
-    def _send(self, status: int, body: bytes, content_type: str):
+    def _send(self, status: int, body: bytes, content_type: str, cache: str = "no-store",
+              etag: str | None = None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, status: int, data):
-        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    def _json(self, status: int, data, cache: str = "no-store", etag: str | None = None):
+        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8", cache, etag)
+
+    def _not_modified(self, etag: str):
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
 
     def _is_local_request(self) -> bool:
         parsed_host = urlparse("http://" + self.headers.get("Host", "")).hostname
@@ -1214,14 +1562,44 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._json(503, {"error": "No se pudo cargar esa página del historial."})
             return
-        if path == "/api/dashboard":
-            _start_dashboard_refresh()
+        if path == "/api/diagnostics":
             with _dashboard_lock:
-                snapshot = dict(_dashboard_state)
-            if snapshot["data"]:
-                self._json(200, snapshot["data"])
-            elif snapshot["error"]:
-                self._json(503, {"error": snapshot["error"]})
+                diagnostics = dict(_diagnostics)
+                diagnostics["timingsMs"] = dict(_diagnostics["timingsMs"])
+            try:
+                diagnostics["lastSyncRuns"] = storage.latest_sync_runs(8)
+                diagnostics["profile"] = storage.load_profile("default")
+            except Exception:
+                diagnostics["lastSyncRuns"] = []
+                diagnostics["profile"] = None
+            diagnostics["serverTime"] = datetime.now(timezone.utc).isoformat()
+            diagnostics["autoRefreshSeconds"] = _AUTO_REFRESH_SECONDS
+            self._json(200, diagnostics)
+            return
+        if path == "/api/dashboard":
+            selected = str(storage.get_setting("selected_league_id") or "default")
+            with _dashboard_lock:
+                state = dict(_dashboard_state)
+            payload = state["data"]
+            if payload is None and not state["error"]:
+                # F1: paint from SQLite immediately while the network refresh runs.
+                persisted = storage.load_dashboard_snapshot(selected, "default")
+                if persisted and persisted["data"].get("schemaVersion") == DASHBOARD_SCHEMA_VERSION:
+                    payload = persisted["data"]
+                    payload["etag"] = persisted.get("etag") or _payload_etag(payload)
+                    with _dashboard_lock:
+                        _diagnostics["snapshotServed"] += 1
+            _start_dashboard_refresh()
+            if payload:
+                etag = payload.get("etag") or _payload_etag(payload)
+                if self.headers.get("If-None-Match") == etag:
+                    with _dashboard_lock:
+                        _diagnostics["notModified"] += 1
+                    self._not_modified(etag)
+                    return
+                self._json(200, payload, cache="no-cache", etag=etag)
+            elif state["error"]:
+                self._json(503, {"error": state["error"]})
             else:
                 self._json(202, {"loading": True})
             return
@@ -1233,7 +1611,8 @@ class _Handler(BaseHTTPRequestHandler):
             from .ai import settings_status
             self._json(200, settings_status())
             return
-        assets = {"/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css",
+        assets = {"/": "index.html", "/app.js": "app.js", "/lineup-board.js": "lineup-board.js",
+                  "/styles.css": "styles.css",
                   "/conectar": "login.html", "/login.js": "login.js",
                   "/configuracion": "settings.html", "/settings.js": "settings.js",
                   "/settings.css": "settings.css"}

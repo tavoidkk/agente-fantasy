@@ -1,7 +1,33 @@
 const $ = (selector) => document.querySelector(selector);
-const money = (value) => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) ? `${new Intl.NumberFormat('es-ES').format(Math.round(Number(value)))} €` : 'n/d';
-const number = (value) => typeof value === 'number' ? new Intl.NumberFormat('es-ES').format(value) : 'n/d';
-const average = (value) => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) ? new Intl.NumberFormat('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1}).format(Number(value)) : 'n/d';
+const numFmt = new Intl.NumberFormat('es-ES');
+const decFmt = new Intl.NumberFormat('es-ES',{maximumFractionDigits:1});
+const isNum = (value) => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+const compactMoney = (value) => { const n = Math.round(Number(value)), abs = Math.abs(n); if (abs >= 1e6) return `${decFmt.format(n/1e6)} M`; if (abs >= 1e4) return `${decFmt.format(n/1e3)} K`; return numFmt.format(n); };
+const moneyExact = (value) => isNum(value) ? `${numFmt.format(Math.round(Number(value)))} €` : 'n/d';
+const money = (value) => isNum(value) ? `${compactMoney(value)} €` : 'n/d';
+const moneyTitle = (value) => isNum(value) ? moneyExact(value) : 'Sin dato de valor';
+const number = (value) => typeof value === 'number' ? numFmt.format(value) : 'n/d';
+const average = (value) => isNum(value) ? new Intl.NumberFormat('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1}).format(Number(value)) : 'n/d';
+const prefersReducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+function withViewTransition(update){ if(typeof document.startViewTransition === 'function' && !prefersReducedMotion()){ document.startViewTransition(update); } else { update(); } }
+function animateValue(el,to,format){
+  if(!el)return;const target=Number(to);
+  if(!isNum(to)){el.textContent=format(to);el.dataset.value='';return}
+  const from=Number(el.dataset.value);const previous=el.dataset.value;
+  el.dataset.value=String(target);
+  if(!previous||!Number.isFinite(from)||prefersReducedMotion()||from===target){el.textContent=format(target);return}
+  const start=performance.now(),duration=560;
+  const tick=now=>{const t=Math.min(1,(now-start)/duration),ease=1-Math.pow(1-t,3);el.textContent=format(from+(target-from)*ease);if(t<1)requestAnimationFrame(tick);else el.textContent=format(target)};
+  requestAnimationFrame(tick);
+}
+function sparklineValues(player){const hist=(player?.ffHistory||[]).map(point=>Number(point.value)).filter(Number.isFinite);if(hist.length>=2)return hist.slice(-24);const days=(player?.priceDays||[]).map(day=>day.value==null?null:Number(day.value)).filter(value=>value!=null).reverse();return days.length>=2?days.slice(-24):null}
+function sparkline(player,width=124,height=32){
+  const values=sparklineValues(player);if(!values)return '';
+  const min=Math.min(...values),max=Math.max(...values),range=max-min||1;
+  const points=values.map((value,index)=>`${(index*(width-6)/(values.length-1)+3).toFixed(1)},${(height-4-(value-min)*(height-8)/range).toFixed(1)}`).join(' ');
+  const up=values[values.length-1]>=values[0];
+  return `<svg class="sparkline ${up?'up':'down'}" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true" focusable="false"><polyline points="${points}" fill="none"/><circle cx="${(width-3).toFixed(1)}" cy="${(height-4-(values[values.length-1]-min)*(height-8)/range).toFixed(1)}" r="2.4"/></svg>`;
+}
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const posCode = {Portero:'POR', Defensa:'DEF', Medio:'MED', Delantero:'DEL', Entrenador:'ENT'};
 const posTone = {Portero:'por', Defensa:'def', Medio:'med', Delantero:'del', Entrenador:'ent'};
@@ -9,7 +35,7 @@ const positionClass = (position) => `pos-${posTone[position]||'other'}`;
 const WATCHLIST_KEY='fantasy-advisor-price-watchlist-v1';
 const RESERVE_KEY='fantasy-advisor-budget-reserve-v1';
 const BENCH_KEY='fantasy-advisor-reserves-v1';
-const DASHBOARD_CACHE_KEY='fantasy-advisor-dashboard-cache-v2';
+const DASHBOARD_CACHE_KEY='fantasy-advisor-dashboard-cache-v6';
 const formations = {'3-4-3':[1,3,4,3],'3-5-2':[1,3,5,2],'4-3-3':[1,4,3,3],'4-4-2':[1,4,4,2],'4-5-1':[1,4,5,1],'5-3-2':[1,5,3,2],'5-4-1':[1,5,4,1],'3-6-1':[1,3,6,1],'3-3-4':[1,3,3,4],'4-2-4':[1,4,2,4],'4-6-0':[1,4,6,0],'5-2-3':[1,5,2,3]};
 let data = null;
 let dashboardLoading = false;
@@ -26,13 +52,74 @@ let activityHistoryComplete = false;
 let activityScanPromise = null;
 let reserveIds = (()=>{try{return JSON.parse(localStorage.getItem(BENCH_KEY)||'{}')}catch{return {}}})();
 let radarVisible = 12;
+let serverOffsetMs = 0;
+let navLockUntil = 0;
 const playerDetailCache = new Map();
 
-function toast(message){const el=$('#toast');el.textContent=message;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),2300)}
+if(window.LineupBoard)LineupBoard.configure({esc,money,number,average,portrait,initials,positionClass,posCode});
+
+function setServerTime(payload){
+  const stamp=Number(payload?.serverTimeMs)||Date.parse(payload?.serverTime||'');
+  if(Number.isFinite(stamp)&&stamp>0)serverOffsetMs=stamp-Date.now();
+}
+function serverNow(){return Date.now()+serverOffsetMs}
+function countParts(target){
+  const ms=Date.parse(target)-serverNow();
+  if(!Number.isFinite(ms))return null;
+  return ms<=0?0:Math.floor(ms/1000);
+}
+function countdown(target,expired='Disponible',invalid='Sin dato'){
+  const seconds=countParts(target);
+  if(seconds===null)return invalid;
+  if(seconds===0)return expired;
+  const days=Math.floor(seconds/86400),hours=Math.floor(seconds%86400/3600),minutes=Math.floor(seconds%3600/60),secs=seconds%60;
+  const clock=`${String(hours).padStart(2,'0')}:${String(minutes).padStart(2,'0')}:${String(secs).padStart(2,'0')}`;
+  return days>=1?`${days} d ${clock}`:clock;
+}
+function wireCountdowns(){
+  document.querySelectorAll('[data-countdown]').forEach(el=>{
+    if(el.dataset.countdownWired==='1')return;el.dataset.countdownWired='1';
+    el.textContent=countdown(el.dataset.countdown,el.dataset.expired||'Disponible',el.dataset.invalid||'Sin dato');
+  });
+}
+setInterval(()=>{
+  document.querySelectorAll('[data-countdown]').forEach(el=>{
+    const text=countdown(el.dataset.countdown,el.dataset.expired||'Disponible',el.dataset.invalid||'Sin dato');
+    if(el.textContent!==text)el.textContent=text;
+  });
+},1000);
+
+function toast(message){const el=$('#toast');if(!el)return;el.textContent=message;el.classList.add('show');try{el.showPopover?.()}catch{}clearTimeout(el._hideTimer);el._hideTimer=setTimeout(()=>{el.classList.remove('show');try{el.hidePopover?.()}catch{}},2600)}
+function applyTheme(theme){document.documentElement.dataset.theme=theme;try{localStorage.setItem('fantasy-advisor-theme',theme)}catch{}}
+function currentTheme(){return document.documentElement.dataset.theme||(window.matchMedia?.('(prefers-color-scheme: light)').matches?'light':'dark')}
 function watchlist(){try{return JSON.parse(localStorage.getItem(WATCHLIST_KEY)||'{}')}catch{return {}}}
 function toggleWatch(id){const items=watchlist(),key=String(id),player=dashboardPlayer(key);if(items[key]){delete items[key];toast('Jugador quitado de favoritos.')}else{items[key]={name:player?.name||'Jugador',lastValue:player?.ffValue??player?.ff?.value??null};toast('Jugador añadido a favoritos.')}localStorage.setItem(WATCHLIST_KEY,JSON.stringify(items));renderDashboard();if(data)renderBuilder()}
 function watchButton(id){const active=Boolean(watchlist()[String(id)]);return `<button type="button" class="watch-toggle ${active?'watching':''}" data-watch-id="${esc(id)}" aria-label="${active?'Quitar de favoritos':'Añadir a favoritos'}" title="${active?'En favoritos':'Añadir a favoritos'}">${active?'★':'☆'}</button>`}
 function trendMatches(player,filter){if(filter==='all')return true;const trend=player.dailyChange!=null?Number(player.dailyChange):player.trend7d!=null?Number(player.trend7d):null;if(trend==null)return false;return filter==='up'?trend>0:trend<0}
+function priceTrendOf(player){return player?.priceTrend||player?.ff?.priceTrend||null}
+function fallingText(trend){
+  if(!trend||typeof trend.dailyChange!=='number'||trend.dailyChange>=0)return null;
+  if(trend.phase==='frenando'){
+    if(trend.daysToFlat)return {label:'ESTIMACIÓN DE LA CAÍDA · LINEAL',text:`≈ ${trend.daysToFlat} días bajando`,detail:trend.estimatedFloor!=null?`suelo estimado ${money(trend.estimatedFloor)}`:trend.summary||''};
+    return {label:'ESTIMACIÓN DE LA CAÍDA · LINEAL',text:'Baja, sin suelo claro',detail:trend.summary||'El freno es demasiado lento para estimar un suelo.'};
+  }
+  return {label:'ESTIMACIÓN DE LA CAÍDA · LINEAL',text:'Sigue bajando, sin freno',detail:trend.summary||'La caída no muestra señal de giro.'};
+}
+function recoveryText(player){
+  const premium=typeof player?.premiumAmount==='number'?player.premiumAmount:(player?.buyoutClause!=null&&player?.value!=null?Number(player.buyoutClause)-Number(player.value):null);
+  const daily=typeof player?.dailyChange==='number'?player.dailyChange:null;
+  if(premium!=null&&premium<=0)return {label:'RECUPERACIÓN DEL SOBREPRECIO · LINEAL',text:'Sin sobreprecio',detail:'La cláusula ya está por debajo del valor de liga'};
+  if(premium!=null&&daily!=null&&daily>0)return {label:'RECUPERACIÓN DEL SOBREPRECIO · LINEAL',text:`≈ ${Math.ceil(premium/daily)} días`,detail:`${money(premium)} ÷ ${money(daily)} al día`};
+  const fall=fallingText(priceTrendOf(player));
+  if(fall)return fall;
+  if(daily===0)return {label:'RECUPERACIÓN DEL SOBREPRECIO · LINEAL',text:'Precio estable',detail:'Sin tendencia que recupere el sobreprecio'};
+  return {label:'RECUPERACIÓN DEL SOBREPRECIO · LINEAL',text:'Datos insuficientes',detail:'FutbolFantasy no publica variación diaria'};
+}
+function adviceBadge(advice){
+  if(!advice)return '';
+  const tone=advice.tone==='good'?'good':advice.tone==='bad'?'bad':advice.tone==='watch'?'watch':'muted';
+  return `<span class="decision ${tone}" title="${esc(advice.reason||'')}">${esc(advice.action)}</span>`;
+}
 function checkWatchlistAlerts(){const items=watchlist(),all=[...(data?.market||[]),...(data?.roster||[]),...(data?.clauseRadar||[]),...(data?.sellRecommendations||[]),...(data?.rivals||[]).flatMap(r=>r.roster||[])],alerts=[];for(const [id,item] of Object.entries(items)){const player=all.find(p=>String(p.masterId)===id),value=player?.ffValue??player?.ff?.value;if(value==null||item.lastValue==null||Number(value)===Number(item.lastValue))continue;const delta=Number(value)-Number(item.lastValue);alerts.push(`${item.name} ${delta>0?'↑':'↓'} ${money(Math.abs(delta))}`);item.lastValue=value}if(alerts.length){localStorage.setItem(WATCHLIST_KEY,JSON.stringify(items));toast(`Cambios FF: ${alerts.slice(0,3).join(' · ')}${alerts.length>3?` y ${alerts.length-3} más`:''}`)}}
 function budgetReserve(){const amount=Number(localStorage.getItem(RESERVE_KEY));return Number.isFinite(amount)&&amount>0?amount:0}
 function saveBudgetReserve(value){const amount=Math.max(0,Number(value)||0);localStorage.setItem(RESERVE_KEY,String(amount));renderBudgetPlanner()}
@@ -45,11 +132,11 @@ function setLoadingOverlay(visible,message='Actualizando tu liga…'){
   $('#loading-message').textContent=message;overlay.classList.toggle('hidden',!visible);
   overlay.setAttribute('aria-busy',String(visible));document.body.classList.toggle('is-loading',visible);
 }
-function readDashboardCache(){try{const saved=JSON.parse(localStorage.getItem(DASHBOARD_CACHE_KEY)||'null');return saved?.version===2&&Array.isArray(saved.data?.roster)&&Array.isArray(saved.data?.market)?saved:null}catch{return null}}
-function saveDashboardCache(snapshot){try{localStorage.setItem(DASHBOARD_CACHE_KEY,JSON.stringify({version:2,savedAt:Date.now(),data:snapshot}))}catch(error){console.warn('No se pudo guardar la copia local del panel:',error)}}
+function readDashboardCache(){try{const saved=JSON.parse(localStorage.getItem(DASHBOARD_CACHE_KEY)||'null');return saved?.version===5&&saved.data?.schemaVersion===6&&Array.isArray(saved.data?.roster)&&Array.isArray(saved.data?.market)?saved:null}catch{return null}}
+function saveDashboardCache(snapshot){try{localStorage.setItem(DASHBOARD_CACHE_KEY,JSON.stringify({version:5,savedAt:Date.now(),data:snapshot}))}catch(error){console.warn('No se pudo guardar la copia local del panel:',error)}}
 function showCachedDashboard(){
   const saved=readDashboardCache();if(!saved)return false;
-  data=saved.data;activityRows=data.activity||[];activityPage=Number(data.activityLastPage)||0;activityVisible=14;activityHistoryComplete=Boolean(data.activityComplete);
+  data=saved.data;setServerTime(data);activityRows=data.activity||[];activityPage=Number(data.activityLastPage)||0;activityVisible=14;activityHistoryComplete=Boolean(data.activityComplete);
   renderDashboard();useRecommended(false);
   const savedAt=new Date(saved.savedAt);$('#updated-at').textContent=`Datos guardados · ${savedAt.toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})}`;
   return true;
@@ -65,7 +152,7 @@ async function loadDashboard(force=false,background=false){
     while(res.status===202){$('#updated-at').textContent='Consultando liga y fuentes…';$('#loading-message').textContent='Sincronizando plantilla, mercado y precios…';await new Promise(resolve=>setTimeout(resolve,900));res=await fetch('/api/dashboard',{cache:'no-store'});payload=await res.json()}
     if(!res.ok)throw new Error(payload.error||'No se pudieron cargar los datos.');
     let draft=null;try{const draftRes=await fetch('/api/draft',{cache:'no-store'});if(draftRes.ok)draft=await draftRes.json()}catch{}
-    data=payload;saveDashboardCache(data);activityRows=data.activity||[];activityPage=Number(data.activityLastPage)||0;activityVisible=14;activityHistoryComplete=Boolean(data.activityComplete);activityScanPromise=null;renderDashboard();checkWatchlistAlerts();
+    data=payload;setServerTime(payload);saveDashboardCache(data);activityRows=data.activity||[];activityPage=Number(data.activityLastPage)||0;activityVisible=14;activityHistoryComplete=Boolean(data.activityComplete);activityScanPromise=null;renderDashboard();checkWatchlistAlerts();
     if(draft.player_ids?.length){$('#formation').value=draft.formation;currentFormation=draft.formation;selectedIds=draft.player_ids.map(id=>id&&playerById(String(id))?String(id):null).slice(0,11);captainId=draft.captain_id&&selectedIds.includes(String(draft.captain_id))?String(draft.captain_id):null;$('#draft-status').textContent=`Guardado ${new Date(draft.updated_at).toLocaleString('es-ES',{dateStyle:'short',timeStyle:'short'})}`;renderBuilder()}
     else if(!selectedIds.some(Boolean))useRecommended(false);else renderBuilder();
     void loadAllActivity();
@@ -84,16 +171,16 @@ function renderDashboard(){
   $('#updated-at').textContent=`Actualizado ${new Date(data.updatedAt).toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})}`;
   $('#hero-manager-name').textContent=data.ownManagerName?.trim()||'de nuevo';
   $('.avatar').textContent=initials(data.ownManagerName||'Mi equipo');
-  $('#balance').textContent=money(data.balance);
+  animateValue($('#balance'),data.balance,value=>money(value));
   $('#overview-activity-list').innerHTML=(data.activity||[]).slice(0,5).map(row=>`<div class="movement-row"><span><b>${esc(row.player||'Jugador')}</b><small>${esc(row.operation||'Movimiento')} · ${esc(row.manager||'Liga')}${row.otherManager?` ↔ ${esc(row.otherManager)}`:''}</small></span><strong>${money(row.amount)}</strong></div>`).join('')||'<div class="movement-empty">Todavía no hay movimientos publicados.</div>';
-  $('#overview-position').textContent=data.teamPosition?`#${data.teamPosition}`:'n/d';
-  $('#overview-value').textContent=money(data.teamValue);
-  $('#overview-points').textContent=data.fixturePoints==null?'n/d':`${number(data.fixturePoints)} pts`;
-  $('#overview-market').textContent=`${(data.market||[]).length} jugadores`;
+  animateValue($('#overview-position'),data.teamPosition,value=>value==null?'n/d':`#${Math.round(value)}`);
+  animateValue($('#overview-value'),data.teamValue,value=>money(value));
+  animateValue($('#overview-points'),data.fixturePoints,value=>`${number(Math.round(value))} pts`);
+  animateValue($('#overview-market'),(data.market||[]).length,value=>`${number(Math.round(value))} jugadores`);
   renderFixtures();
   const fieldCount=data.roster.filter(p=>p.position!=='Entrenador').length;const coachCount=data.roster.length-fieldCount;
   $('#bench-count').textContent=`${fieldCount} jugadores${coachCount?` · ${coachCount} entrenadores`:''}`;
-  renderRecommendations();renderMarket();renderRivals();renderActivity();renderClauseRadar();renderSales();renderFavorites();renderBudgetPlanner();
+  renderRecommendations();renderMarket();renderOffers();renderRivals();renderActivity();renderClauseRadar();renderSales();renderFavorites();renderBudgetPlanner();wireCountdowns();
 }
 
 function renderSquadTotals(){
@@ -124,48 +211,61 @@ function renderRecommendations(){
 
 function renderMarket(){
   const q=$('#market-search').value.trim().toLocaleLowerCase('es');const pos=$('#position-filter').value;const sort=$('#market-sort').value;
-  const trend=$('#market-trend-filter')?.value||'all';let rows=data.market.filter(p=>(!q||p.name.toLocaleLowerCase('es').includes(q)||p.club.toLocaleLowerCase('es').includes(q))&&(!pos||p.position===pos)&&trendMatches(p,trend));
+  const trend=$('#market-trend-filter')?.value||'all';let rows=(data.marketDisplay||[]).filter(p=>(!q||p.name.toLocaleLowerCase('es').includes(q)||p.club.toLocaleLowerCase('es').includes(q))&&(!pos||p.position===pos)&&trendMatches(p,trend));
   if(sort==='trend')rows.sort((a,b)=>(b.trend7d??-999)-(a.trend7d??-999));else if(sort==='points')rows.sort((a,b)=>(b.points??-1)-(a.points??-1));else if(sort==='value')rows.sort((a,b)=>(a.asking??a.value??0)-(b.asking??b.value??0));
-  $('#market-count').textContent=`${rows.length} jugadores`;
+  const missingPriceChanges=rows.filter(p=>typeof p.dailyChange!=='number').length;$('#market-count').textContent=`${rows.length} jugadores${missingPriceChanges?` · ${missingPriceChanges} sin cambio FF, visibles igualmente`:''}`;
   const leagueRows=rows.filter(p=>p.listingType==='marketPlayerLeague');const managerRows=rows.filter(p=>p.listingType==='marketPlayerTeam');
   $('#league-market-count').textContent=`${leagueRows.length}`;$('#manager-market-count').textContent=`${managerRows.length}`;
   const card=p=>{
-    const daily=typeof p.dailyChange==='number'?`${p.dailyChange>0?'↑':p.dailyChange<0?'↓':'•'} ${money(Math.abs(p.dailyChange))} · ${p.dailyPct==null?'':`${p.dailyPct>0?'+':''}${p.dailyPct.toFixed(1)}%`} · 24 h`:'Cambio diario n/d';
-    const trendClass=(p.dailyChange??0)>0?'trend-up':(p.dailyChange??0)<0?'trend-down':'';
-    const owner=p.owner?`<span class="owner-badge">En venta por ${esc(p.owner)}</span>`:'<span class="owner-badge free">Puja al mercado de LALIGA</span>';
-    const star=p.recommended?'<span class="recommended-star" title="Compra recomendada">★ RECOMENDADO</span>':'';
-    const bid=p.recommended&&p.recommendedBidCeiling!=null?`<div class="bid-guide bid-guide-compact"><small>${p.recommendedBidFloor===p.recommendedBidCeiling?'PUJA ORIENTATIVA':'RANGO SUGERIDO'}</small><b>${p.recommendedBidFloor===p.recommendedBidCeiling?money(p.recommendedBidCeiling):`${money(p.recommendedBidTarget??p.recommendedBidFloor)} – ${money(p.recommendedBidCeiling)}`}</b><span class="bid-evidence">${esc(p.bidGuidance?.confidence||'Baja')} · ${esc(p.bidGuidance?.historicalSample||0)} operaciones comparables</span></div>`:'';
-    const clause=p.owner?`<div class="clause-card">Cláusula ${money(p.buyoutClause)}${p.shielded?' · protegido':''}</div>`:'';
+    const daily=typeof p.dailyChange==='number'?`${p.dailyChange>0?'↑':p.dailyChange<0?'↓':'•'} ${money(Math.abs(p.dailyChange))}${p.dailyPct==null?'':` · ${p.dailyPct>0?'+':''}${p.dailyPct.toFixed(1)}%`}`:'FF n/d';
+    const trendClass=(p.dailyChange??0)>0?'trend-up':(p.dailyChange??0)<0?'trend-down':'muted';
+    const listed=`<span class="market-expiry" title="Caducidad publicada por LALIGA"><span aria-hidden="true">◷</span> ${esc(p.listingCountdown||'Sin caducidad')}</span>`;
+    const offers=p.hasOffers?`<span class="offer-badge" title="La API publica el número de ofertas, no su importe">${number(p.offerCount)} oferta${p.offerCount===1?'':'s'}${p.offerAdvice?` · ${esc(p.offerAdvice)}`:''}</span>`:'';
+    const owner=p.owner?`<span class="owner-badge">${esc(p.owner)}</span>`:'<span class="owner-badge free">LALIGA</span>';
+    const star=p.recommended?'<span class="recommended-star" title="Compra recomendada">★</span>':'';
+    const bid=p.recommended&&p.recommendedBidCeiling!=null?`<span class="market-bid" title="${esc(p.bidGuidance?.confidence||'Confianza baja')} · ${esc(p.bidGuidance?.historicalSample||0)} operaciones comparables"><small>PUJA</small><b>${money(p.recommendedBidCeiling)}</b></span>`:'';
+    const clause=p.owner?`<span class="market-clause" title="Cláusula del jugador">Cl. ${money(p.buyoutClause)}${p.shielded?' 🔒':''}</span>`:'';
     const priceLabel=p.owner?'PRECIO DE SALIDA':'PRECIO LALIGA';
-    return `<article class="player-card market-card ${p.recommended?'is-recommended':''}" role="button" tabindex="0" data-player-id="${esc(p.masterId)}" aria-label="Ver ficha de ${esc(p.name)}"><div class="player-card-top"><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span>${watchButton(p.masterId)}<span class="trend-tag ${trendClass}">${esc(daily)}</span></div><div class="player-main"><div class="player-art">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div><div class="player-name">${esc(p.name)}</div><div class="player-club">${esc(p.club)} · ${number(p.points)} pts · media ${average(p.averagePoints)}</div></div></div>${owner}${star}<div class="player-price-row"><div><div class="price-label">${priceLabel}</div><div class="price-value">${money(p.asking??p.value)}</div></div></div>${clause}${bid}</article>`;
+    const showValue=p.owner&&p.value!=null&&p.asking!=null&&Number(p.value)!==Number(p.asking);
+    return `<article class="player-card market-card market-card-compact ${p.recommended?'is-recommended':''}" role="button" tabindex="0" data-player-id="${esc(p.masterId)}" aria-label="Abrir la ficha de ${esc(p.name)}"><div class="market-card-head"><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span><span class="trend-tag ${trendClass}">${esc(daily)}</span>${watchButton(p.masterId)}</div><div class="market-card-body"><div class="player-art">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div class="market-card-id"><div class="player-name">${esc(p.name)}</div><div class="player-club">${esc(p.club)} · ${number(p.points)} pts · media ${average(p.averagePoints)}</div><div class="market-card-tags">${owner}${star}${offers}${clause}</div></div><span class="card-spark" title="Tendencia de precio reciente">${sparkline(p)}</span></div><div class="market-card-price"><div><small>${priceLabel}</small><b title="${moneyTitle(p.asking??p.value)}">${money(p.asking??p.value)}</b></div>${showValue?`<div><small>VALOR LIGA</small><b title="${moneyTitle(p.value)}">${money(p.value)}</b></div>`:''}${bid}</div><div class="market-card-foot">${listed}<button type="button" class="market-card-open" data-open-player="${esc(p.masterId)}">Ver ficha <span aria-hidden="true">→</span></button></div></article>`;
   };
   $('#league-market-grid').innerHTML=leagueRows.slice(0,60).map(card).join('')||'<div class="empty-state">No hay jugadores del mercado LALIGA con estos filtros.</div>';
   $('#manager-market-grid').innerHTML=managerRows.slice(0,60).map(card).join('')||'<div class="empty-state">No hay jugadores puestos en venta por managers con estos filtros.</div>';
   wirePlayerCards('#league-market-grid, #manager-market-grid');wireWatchButtons('#league-market-grid, #manager-market-grid');
+  document.querySelectorAll('#league-market-grid [data-open-player], #manager-market-grid [data-open-player]').forEach(button=>{if(button.dataset.openWired==='1')return;button.dataset.openWired='1';button.addEventListener('click',event=>{event.stopPropagation();openPlayer(button.dataset.openPlayer)})});
+}
+
+function renderOffers(){
+  const rows=data?.offerInbox||[];$('#offer-count').textContent=`${rows.length} de tus anuncios`;
+  const adviceCard=p=>{
+    const sell=p.offerAdvice==='Vender';
+    const diff=p.offerPremium;
+    const diffClass=diff==null?'':diff>0?'offer-up':diff<0?'offer-down':'offer-even';
+    const diffText=diff==null?'Diferencia no calculable':`${diff>0?'+':diff<0?'−':''}${money(Math.abs(diff))}${p.offerPremiumPct==null?'':` (${p.offerPremiumPct>0?'+':''}${p.offerPremiumPct.toFixed(1)}%)`} ${diff>0?'a tu favor':'por debajo del valor'}`;
+    return `<article class="insight-card offer-card ${sell?'is-sell':'is-hold'}" role="button" tabindex="0" data-player-id="${esc(p.masterId)}" aria-label="Abrir la ficha de ${esc(p.name)}"><div class="insight-card-top"><span class="decision ${sell?'good':'watch'}">${esc(p.offerAdvice||'No vender')}</span><span class="trend-tag">${number(p.offerCount)} oferta${p.offerCount===1?'':'s'}</span></div><div class="insight-player"><div class="mini-portrait">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div><b>${esc(p.name)}</b><small><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span> ${esc(p.club)}</small></div>${watchButton(p.masterId)}</div><div class="offer-compare"><div><small>PRECIO OFRECIDO</small><b>${money(p.asking)}</b></div><span class="offer-vs" aria-hidden="true">vs</span><div><small>VALOR DEL JUGADOR</small><b>${money(p.value)}</b></div></div><div class="offer-delta ${diffClass}">${esc(diffText)}</div><div class="offer-foot"><span>${esc(p.offerReason||'Sin detalle publicado por la API.')}</span><span class="market-expiry" title="Caducidad publicada por LALIGA"><span aria-hidden="true">◷</span> ${esc(p.listingCountdown||'Sin caducidad')}</span></div><small class="offer-note">La API no detalla el importe de cada oferta: comparamos el precio publicado en tu anuncio con el valor de liga.</small></article>`;
+  };
+  $('#offer-grid').innerHTML=rows.map(adviceCard).join('')||'<div class="empty-state">No tienes ofertas activas en tus anuncios ahora mismo.</div>';
+  wireInsightCards();
 }
 
 function renderClauseRadar(){
-  const trend=$('#radar-trend-filter')?.value||'all';const unique=new Map();for(const player of data.clauseRadar||[]){const id=String(player.masterId||'');if(id&&!unique.has(id))unique.set(id,player)}const rows=[...unique.values()].filter(p=>trendMatches(p,trend)).sort((a,b)=>{
-    const now=Date.now();
-    const aUntil=a.clauseLockedUntil?new Date(a.clauseLockedUntil).getTime():NaN,bUntil=b.clauseLockedUntil?new Date(b.clauseLockedUntil).getTime():NaN;
-    const aLocked=Boolean(a.shielded||(Number.isFinite(aUntil)&&aUntil>now)),bLocked=Boolean(b.shielded||(Number.isFinite(bUntil)&&bUntil>now));
-    if(aLocked!==bLocked)return aLocked?1:-1;
-    const aNoClause=a.buyoutClause==null,bNoClause=b.buyoutClause==null;
-    if(aNoClause!==bNoClause)return aNoClause?1:-1;
-    const aTime=aLocked?(Number.isFinite(aUntil)?aUntil:Number.POSITIVE_INFINITY):0,bTime=bLocked?(Number.isFinite(bUntil)?bUntil:Number.POSITIVE_INFINITY):0;
-    if(aLocked&&bLocked&&aTime!==bTime)return aTime-bTime;
-    return (b.recommendation==='Recomendable')-(a.recommendation==='Recomendable')||(b.signals?.length||0)-(a.signals?.length||0);
-  });$('#radar-count').textContent=`${Math.min(rows.length,radarVisible)} de ${rows.length}`;
+  const trend=$('#radar-trend-filter')?.value||'all';const groupFilter=$('#radar-group-filter')?.value||'all';
+  const unique=new Map();for(const player of data.clauseRadar||[]){const id=String(player.masterId||'');if(id&&!unique.has(id))unique.set(id,player)}
+  // Server order already ranks by group and clause quality (best recovery first,
+  // long overprices last). Do not re-sort here: it used to invert the list.
+  const rows=[...unique.values()].filter(p=>trendMatches(p,trend)&&(groupFilter==='all'||p.radarGroup===groupFilter));
+  const counts=data.radarGroupCounts||{};
+  $('#radar-count').textContent=`${Math.min(rows.length,radarVisible)} de ${rows.length}${groupFilter==='all'?` · ${counts.A||0} ahora · ${counts.B||0} en 24 h · ${counts.C||0} bloqueados`:''}`;
   $('#clause-radar-grid').innerHTML=rows.slice(0,radarVisible).map(p=>{
     const daily=p.dailyChange==null?'Cambio diario n/d':`${p.dailyChange>0?'↑':p.dailyChange<0?'↓':'•'} ${money(Math.abs(p.dailyChange))} · ${p.dailyPct==null?'':`${p.dailyPct>0?'+':''}${p.dailyPct.toFixed(1)}%`} · 24 h`;
-    const until=p.clauseLockedUntil?lockCountdown(p.clauseLockedUntil):'';
-    const timeLocked=Boolean(p.clauseLockedUntil&&new Date(p.clauseLockedUntil).getTime()>Date.now());const blocked=Boolean(p.shielded||timeLocked);
-    const lockBadge=`<span class="clause-lock ${blocked?'locked':'unlocked'}" title="${esc(p.shielded?'Jugador protegido':until||'Sin bloqueo informado')}">${p.shielded?'🔒 Protegido':blocked?'🔒 Bloqueado':'🔓 Disponible'}${timeLocked?` · ${esc(until.replace('Bloqueada ',''))}`:''}</span>`;
+    const until=p.clauseCountdown||countdown(p.clauseLockedUntil,'Disponible ahora','Sin fecha publicada');
+    const timeLocked=Boolean(p.clauseLockedUntil&&Date.parse(p.clauseLockedUntil)>serverNow());const blocked=Boolean(p.shielded||timeLocked);
+    const lockBadge=`<span class="radar-group group-${esc(p.radarGroup||'D')}">${esc(p.radarGroupLabel||'Sin cláusula o sin datos')}</span><span class="clause-lock ${blocked?'locked':'unlocked'}" title="${esc(p.shielded?'Jugador protegido':until||'Sin bloqueo informado')}">${p.shielded?'🔒 Protegido':blocked?'🔒 Bloqueado':'🔓 Disponible'}${timeLocked?` · ${esc(until)}`:''}</span><span class="radar-action">${esc(p.radarAction||'Ver ficha')}</span>`;
     const premium=p.premiumAmount==null?'':`${money(p.premiumAmount)} ${p.premiumPct==null?'':`(${p.premiumPct>0?'+':''}${p.premiumPct.toFixed(1)}%)`} sobre valor de liga`;
-    const recovery=p.premiumAmount==null?'Datos insuficientes':p.premiumAmount<=0?'Sin sobreprecio':p.dailyChange>0?`≈ ${Math.ceil(p.premiumAmount/p.dailyChange)} días`:'No estimable con tendencia actual';
+    const recovery=recoveryText(p);
     const status=p.recommendation==='Recomendable'?'good':p.recommendation==='Vigilar'?'watch':'muted';
-    return `<article class="insight-card" role="button" tabindex="0" data-player-id="${esc(p.masterId)}"><div class="insight-card-top"><span class="decision ${status}">${esc(p.recommendation)}</span><span class="trend-tag ${(p.dailyChange??0)>=0?'trend-up':'trend-down'}">${esc(daily)}</span></div><div class="insight-player"><div class="mini-portrait">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div><b>${esc(p.name)}</b><small><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span> ${esc(p.club)} · ${esc(p.manager)}</small></div>${watchButton(p.masterId)}</div>${lockBadge}<div class="signal-tags">${(p.signals||[]).map(s=>`<span>${esc(s)}</span>`).join('')||'<span>Sin señales</span>'}</div><div class="insight-numbers"><div><small>CLÁUSULA</small><b>${money(p.buyoutClause)}</b><small>${esc(p.shielded?'Protegido':until||'Sin bloqueo informado')}</small></div><div><small>VALOR LIGA</small><b>${money(p.value)}</b><small>${esc(premium||'Diferencia no calculable')}</small></div></div><div class="recovery-mini"><small>RECUPERACIÓN DEL SOBREPRECIO · LINEAL</small><b>${esc(recovery)}</b><span>${money(p.premiumAmount)} ÷ ${p.dailyChange>0?`${money(p.dailyChange)} al día`:'variación diaria n/d'}</span></div><div class="insight-foot">${esc(p.recommendationReason)}</div></article>`;
-  }).join('')||'<div class="empty-state">No hay señales de subida, rendimiento o titularidad en jugadores rivales.</div>';
+    return `<article class="insight-card" role="button" tabindex="0" data-player-id="${esc(p.masterId)}"><div class="insight-card-top"><span class="decision ${status}">${esc(p.recommendation)}</span>${adviceBadge(p.buyAdvice)}<span class="trend-tag ${(p.dailyChange??0)>=0?'trend-up':'trend-down'}">${esc(daily)}</span></div><div class="insight-player"><div class="mini-portrait">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div><b>${esc(p.name)}</b><small><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span> ${esc(p.club)} · ${esc(p.manager)}</small></div>${watchButton(p.masterId)}</div>${lockBadge}<div class="signal-tags">${(p.signals||[]).map(s=>`<span>${esc(s)}</span>`).join('')||'<span>Sin señales</span>'}</div><div class="insight-numbers"><div><small>CLÁUSULA</small><b>${money(p.buyoutClause)}</b><small>${esc(p.shielded?'Protegido':until||'Sin bloqueo informado')}</small></div><div><small>VALOR LIGA</small><b>${money(p.value)}</b><small>${esc(premium||'Diferencia no calculable')}</small></div></div><div class="recovery-mini"><small>${esc(recovery.label)}</small><b>${esc(recovery.text)}</b><span>${esc(recovery.detail)}</span></div><div class="insight-foot">${esc(p.radarWhy||p.recommendationReason)}</div></article>`;
+  }).join('')||`<div class="empty-state">${groupFilter==='all'?'No hay señales de subida, rendimiento o titularidad en jugadores rivales.':'No hay jugadores en este estado con los filtros actuales.'}</div>`;
   $('#radar-more').classList.toggle('hidden',rows.length<=radarVisible);
   wireInsightCards();
 }
@@ -180,14 +280,14 @@ function renderFavorites(){
   const favorites=watchlist(),all=[...(data.market||[]),...(data.roster||[]),...(data.clauseRadar||[]),...(data.sellRecommendations||[]),...(data.rivals||[]).flatMap(r=>r.roster||[])];
   const unique=new Map();for(const p of all)if(p.masterId&&favorites[String(p.masterId)]){const key=String(p.masterId),previous=unique.get(key)||{},merged={...previous,...p};for(const field of ['buyoutClause','clauseLockedUntil','manager','owner','dailyChange','dailyPct','image','value'])if(merged[field]==null&&previous[field]!=null)merged[field]=previous[field];unique.set(key,merged)}
   const rows=[...unique.values()].filter(p=>trendMatches(p,$('#favorites-trend-filter')?.value||'all'));$('#favorites-count').textContent=`${rows.length} jugadores`;
-  $('#favorites-grid').innerHTML=rows.map(p=>{const daily=p.dailyChange==null?'FF n/d':`${p.dailyChange>0?'↑':p.dailyChange<0?'↓':'•'} ${money(Math.abs(p.dailyChange))} · ${p.dailyPct==null?'':`${p.dailyPct>0?'+':''}${p.dailyPct.toFixed(1)}%`} / 24 h`;const own=data.roster.some(row=>String(row.masterId)===String(p.masterId));const clause=p.buyoutClause!=null?`<b>${money(p.buyoutClause)}</b>${p.clauseLockedUntil?`<small> ${esc(lockCountdown(p.clauseLockedUntil))}</small>`:''}`:own?'<b>No aplica · jugador propio</b>':p.manager||p.owner?'<b>No publicada</b>':'<b>Sin dueño · no aplica</b>';const premium=p.buyoutClause!=null&&p.value!=null?Number(p.buyoutClause)-Number(p.value):null;const recovery=premium==null?'':premium<=0?' · sin sobreprecio':p.dailyChange>0?` · recuperas diferencial en ≈ ${Math.ceil(premium/p.dailyChange)} días`:' · recuperación no estimable';const clauseHtml=`<div class="favorite-clause"><span>CLÁUSULA</span>${clause}<small class="favorite-recovery">${esc(recovery)}</small></div>`;return `<article class="player-card favorite-card" role="button" tabindex="0" data-player-id="${esc(p.masterId)}"><div class="player-card-top"><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span>${watchButton(p.masterId)}<span class="trend-tag ${(p.dailyChange??0)>=0?'trend-up':'trend-down'}">${esc(daily)}</span></div><div class="player-main"><div class="player-art">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div><div class="player-name">${esc(p.name)}</div><div class="player-club">${esc(p.club||'—')} · ${esc(p.manager||p.owner||'')}</div></div></div><div class="player-price-row"><div><div class="price-label">PRECIO ACTUAL</div><div class="price-value">${money(p.value)}</div><small class="reference-difference">${p.dailyChange==null?'Rentabilidad diaria n/d':`Rentabilidad estimada ${p.dailyChange>0?'+':''}${money(p.dailyChange)} / día`}</small>${clauseHtml}</div></div></article>`}).join('')||'<div class="empty-state">Aún no hay favoritos. Pulsa ☆ en una tarjeta para seguir su precio.</div>';
+  $('#favorites-grid').innerHTML=rows.map(p=>{const daily=p.dailyChange==null?'FF n/d':`${p.dailyChange>0?'↑':p.dailyChange<0?'↓':'•'} ${money(Math.abs(p.dailyChange))} · ${p.dailyPct==null?'':`${p.dailyPct>0?'+':''}${p.dailyPct.toFixed(1)}%`} / 24 h`;const own=data.roster.some(row=>String(row.masterId)===String(p.masterId));const clause=p.buyoutClause!=null?`<b>${money(p.buyoutClause)}</b>${p.clauseLockedUntil?`<small> ${esc(lockCountdown(p.clauseLockedUntil))}</small>`:''}`:own?'<b>No aplica · jugador propio</b>':p.manager||p.owner?'<b>No publicada</b>':'<b>Sin dueño · no aplica</b>';const premium=p.buyoutClause!=null&&p.value!=null?Number(p.buyoutClause)-Number(p.value):null;const fall=p.dailyChange>0?null:fallingText(priceTrendOf(p));const recovery=premium==null?'':premium<=0?' · sin sobreprecio':p.dailyChange>0?` · recuperas diferencial en ≈ ${Math.ceil(premium/p.dailyChange)} días`:fall?` · ${fall.text.toLowerCase()}`:' · sin estimación de caída';const clauseHtml=`<div class="favorite-clause"><span>CLÁUSULA</span>${clause}<small class="favorite-recovery">${esc(recovery)}</small></div>`;return `<article class="player-card favorite-card" role="button" tabindex="0" data-player-id="${esc(p.masterId)}"><div class="player-card-top"><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span>${watchButton(p.masterId)}<span class="trend-tag ${(p.dailyChange??0)>=0?'trend-up':'trend-down'}">${esc(daily)}</span></div><div class="player-main"><div class="player-art">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div><div class="player-name">${esc(p.name)}</div><div class="player-club">${esc(p.club||'—')} · ${esc(p.manager||p.owner||'')}</div></div></div><div class="player-price-row"><div><div class="price-label">PRECIO ACTUAL</div><div class="price-value" title="${moneyTitle(p.value)}">${money(p.value)}</div><small class="reference-difference">${p.dailyChange==null?'Rentabilidad diaria n/d':`Rentabilidad estimada ${p.dailyChange>0?'+':''}${money(p.dailyChange)} / día`}</small>${clauseHtml}</div>${sparkline(p,88,26)}</div></article>`}).join('')||'<div class="empty-state">Aún no hay favoritos. Pulsa ☆ en una tarjeta para seguir su precio.</div>';
   wirePlayerCards('#favorites-grid');wireWatchButtons('#favorites-grid');
 }
 
 function wireInsightCards(){wirePlayerCards('.insight-grid');wireWatchButtons('.insight-grid')}
 function wirePlayerCards(selector){document.querySelectorAll(`:is(${selector}) [data-player-id]`).forEach(el=>{if(el.dataset.wired==='1')return;el.dataset.wired='1';el.addEventListener('click',event=>{if(event.target.closest('.watch-toggle'))return;const id=el.dataset.playerId;if(id)openPlayer(id)});el.addEventListener('keydown',event=>{if(event.target.closest('.watch-toggle'))return;if(event.key==='Enter'||event.key===' '){event.preventDefault();openPlayer(el.dataset.playerId)}})})}
 function wireWatchButtons(selector){document.querySelectorAll(`:is(${selector}) .watch-toggle[data-watch-id]`).forEach(button=>{if(button.dataset.wired==='1')return;button.dataset.wired='1';button.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();toggleWatch(button.dataset.watchId)})})}
-function lockCountdown(value){const ms=new Date(value).getTime()-Date.now();if(Number.isNaN(ms))return 'Bloqueo informado';if(ms<=0)return 'Disponible según fecha API';const hours=Math.ceil(ms/3600000);return hours>=24?`Bloqueada ${Math.floor(hours/24)} d ${hours%24} h`:`Bloqueada ${hours} h`;}
+function lockCountdown(value){const ms=Date.parse(value)-serverNow();if(!Number.isFinite(ms))return 'Bloqueo informado';if(ms<=0)return 'Disponible según fecha API';return `Bloqueada ${countdown(value,'Disponible según fecha API','Bloqueo informado')}`;}
 
 function historyChart(sourceRows,localRows){
   const points=[...(sourceRows||[]).map(row=>({date:row.date,value:row.value==null?NaN:Number(row.value),source:'FutbolFantasy'})),...(localRows||[]).map(row=>({date:row.observed_at,value:row.current_value==null?NaN:Number(row.current_value),source:'Captura local'}))].filter(p=>Number.isFinite(p.value)&&!Number.isNaN(new Date(p.date).getTime())).sort((a,b)=>new Date(a.date)-new Date(b.date));
@@ -198,9 +298,10 @@ function historyChart(sourceRows,localRows){
   const first=new Date(distinct[0].date).getTime(),last=new Date(distinct.at(-1).date).getTime(),span=last-first||1;
   const xy=distinct.map(p=>({x:L+(new Date(p.date).getTime()-first)*(W-L-R)/span,y:T+(max-p.value)*(H-T-B)/range,p}));
   const line=xy.map(p=>`${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '),area=`${L},${H-B} ${line} ${W-R},${H-B}`;
+  const periodDelta=distinct.at(-1).value-distinct[0].value;
   const guides=[0,1,2,3].map(i=>{const y=T+i*(H-T-B)/3,val=max-i*range/3;return `<line x1="${L}" y1="${y}" x2="${W-R}" y2="${y}" class="chart-gridline"/><text x="${L-8}" y="${y+4}" text-anchor="end">${money(val)}</text>`}).join('');
-  const dots=xy.map(({x,y,p},index)=>{const previous=distinct[index-1],delta=previous?p.value-previous.value:null,pct=previous&&previous.value?delta/previous.value*100:null;const change=delta==null?'Sin punto anterior':`${delta>0?'+':''}${money(delta)} (${pct>0?'+':''}${pct?.toFixed(2)}%)`;const label=`${dateLabel(p.date)} · ${money(p.value)} · ${change} · ${p.source}`;return `<circle cx="${x}" cy="${y}" r="12" class="chart-hit" tabindex="0" role="graphics-symbol" aria-label="${esc(label)}" data-chart-tip="${esc(label)}"/><circle cx="${x}" cy="${y}" r="5" class="chart-point" aria-hidden="true"/>`}).join('');
-  return `<div class="history-chart-wrap"><svg class="history-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Historial de valores reales de FutbolFantasy">${guides}<polygon points="${area}" class="chart-area"/><polyline points="${line}" class="chart-line"/>${dots}<text x="${L}" y="${H-12}">${esc(new Date(distinct[0].date).toLocaleDateString('es-ES',{day:'2-digit',month:'short'}))}</text><text x="${W-R}" y="${H-12}" text-anchor="end">${esc(new Date(distinct.at(-1).date).toLocaleDateString('es-ES',{day:'2-digit',month:'short'}))}</text></svg><div class="chart-tooltip" role="status" aria-live="polite"></div></div>`;
+  const dots=xy.map(({x,y,p},index)=>{const previous=distinct[index-1],delta=previous?p.value-previous.value:null,pct=previous&&previous.value?delta/previous.value*100:null;const change=delta==null?'Sin punto anterior':`${delta>0?'+':''}${money(delta)} (${pct>0?'+':''}${pct?.toFixed(2)}%)`;const label=`${dateLabel(p.date)} · ${money(p.value)} · ${change} · ${p.source}`;return `<circle cx="${x}" cy="${y}" r="12" class="chart-hit" tabindex="0" role="graphics-symbol" aria-label="${esc(label)}" data-chart-tip="${esc(label)}"/><circle cx="${x}" cy="${y}" r="4" class="chart-point" aria-hidden="true"/>`}).join('');
+  return `<div class="history-chart-wrap"><svg class="history-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Historial de valores reales de FutbolFantasy">${guides}<polygon points="${area}" class="chart-area"/><polyline points="${line}" class="chart-line" vector-effect="non-scaling-stroke"/>${dots}<text x="${W-R}" y="${T+2}" text-anchor="end" class="chart-delta">${periodDelta>0?'+':''}${money(periodDelta)} en el periodo</text><text x="${L}" y="${H-12}">${esc(new Date(distinct[0].date).toLocaleDateString('es-ES',{day:'2-digit',month:'short'}))}</text><text x="${W-R}" y="${H-12}" text-anchor="end">${esc(new Date(distinct.at(-1).date).toLocaleDateString('es-ES',{day:'2-digit',month:'short'}))}</text></svg><div class="chart-tooltip" role="status" aria-live="polite"></div></div>`;
 }
 
 function wireHistoryTooltip(){
@@ -218,14 +319,20 @@ function dashboardPlayer(id){return [...(data?.market||[]),...(data?.roster||[])
 function shortDate(value){const d=new Date(`${value}T12:00:00`);return Number.isNaN(d.getTime())?value:d.toLocaleDateString('es-ES',{day:'2-digit',month:'short'})}
 function renderPlayerDetail(p){
   const rec=p.recommendation||{},stats=p.transactionStats||{},ff=p.ff||{},priceStats=p.priceStats30d||{};
-  const salePrice=p.asking!=null&&p.asking!==p.value?p.asking:null;
   const ownedPlayer=(data?.roster||[]).find(row=>String(row.masterId)===String(p.id));
   const rivalPurchase=!ownedPlayer&&p.owner&&p.purchase?.amount!=null?p.purchase.amount:null;
-  const purchasePrice=ownedPlayer?(p.purchase?.amount??ownedPlayer.purchase?.amount??null):rivalPurchase??(p.owner?null:(p.asking??p.value));
+  const purchasePrice=ownedPlayer?(p.purchase?.amount??ownedPlayer.purchase?.amount??null):rivalPurchase;
+  const saleStat=p.asking!=null?`<div class="detail-stat"><small>PRECIO DE SALIDA</small><b>${money(p.asking)}</b><small>Precio publicado en el anuncio</small></div>`:'';
+  const watchAction=ownedPlayer
+    ? 'Vigilar: revisa titularidad y cambio diario antes de decidir sobre este jugador.'
+    : rec.offerTarget!=null
+      ? `Vigilar: puja objetivo ${money(rec.offerTarget)} · no superes ${money(rec.offerCeiling??rec.offerTarget)}. Confirma minutos y calendario.`
+      : 'Vigilar: espera una referencia de precio comparable antes de pujar; revisa titularidad y calendario.';
   const profit=purchasePrice!=null&&p.value!=null?Number(p.value)-Number(purchasePrice):null;
   const premium=profit==null?null:Math.max(0,-profit);
   const recoveryDays=premium===0?0:premium!=null&&ff.dailyChange>0?Math.ceil(premium/ff.dailyChange):null;
-  const recoveryHtml=premium==null?'<div class="recovery-card muted"><b>Recuperación no calculable</b><small>Falta un coste de compra o valor de mercado verificable.</small></div>':premium===0?`<div class="recovery-card recovered"><b>${ownedPlayer?'0 días · inversión recuperada':'0 días · sin sobreprecio'}${ownedPlayer&&profit>0?` · beneficio actual ${money(profit)}`:''}</b><small>${ownedPlayer?`Coste ${money(purchasePrice)} · ${esc(p.purchase?.confidence||ownedPlayer.purchase?.confidence||'Coste estimado')}`:'La compra no parte con una diferencia que recuperar.'}</small></div>`:recoveryDays!=null?`<div class="recovery-card"><div><small>DÍAS PARA RECUPERAR LA INVERSIÓN</small><b>≈ ${recoveryDays} días</b></div><span>${money(premium)} pendientes ÷ ${money(ff.dailyChange)} de subida diaria</span><small>Inversión ${money(purchasePrice)} · precio actual ${money(p.value)}. Proyección lineal con el cambio FF de 24 h; no garantiza que continúe.</small></div>`:`<div class="recovery-card muted"><b>Sin recuperación estimable con la tendencia actual</b><small>${ff.dailyChange==null?'FutbolFantasy no publica variación diaria para este jugador.':'El precio no está subiendo ahora.'} Coste estimado ${money(purchasePrice)} · valor actual ${money(p.value)}.</small></div>`;
+  const fall=fallingText(priceTrendOf(p));
+  const recoveryHtml=premium==null?'<div class="recovery-card muted"><b>Recuperación no calculable</b><small>Falta un coste de compra o valor de mercado verificable.</small></div>':premium===0?`<div class="recovery-card recovered"><b>${ownedPlayer?'0 días · inversión recuperada':'0 días · sin sobreprecio'}${ownedPlayer&&profit>0?` · beneficio actual ${money(profit)}`:''}</b><small>${ownedPlayer?`Coste ${money(purchasePrice)} · ${esc(p.purchase?.confidence||ownedPlayer.purchase?.confidence||'Coste estimado')}`:'La compra no parte con una diferencia que recuperar.'}</small></div>`:recoveryDays!=null?`<div class="recovery-card"><div><small>DÍAS PARA RECUPERAR LA INVERSIÓN</small><b>≈ ${recoveryDays} días</b></div><span>${money(premium)} pendientes ÷ ${money(ff.dailyChange)} de subida diaria</span><small>Inversión ${money(purchasePrice)} · precio actual ${money(p.value)}. Proyección lineal con el cambio FF de 24 h; no garantiza que continúe.</small></div>`:fall?`<div class="recovery-card"><div><small>${esc(fall.label)}</small><b>${esc(fall.text)}</b></div><span>${esc(fall.detail)}</span><small>${esc(ff.priceTrend?.summary||'')} Coste estimado ${money(purchasePrice)} · valor actual ${money(p.value)}. Proyección lineal; no garantiza un suelo.</small></div>`:`<div class="recovery-card muted"><b>Sin recuperación estimable con la tendencia actual</b><small>${ff.dailyChange==null?'FutbolFantasy no publica variación diaria para este jugador.':'El precio no está subiendo ahora.'} Coste estimado ${money(purchasePrice)} · valor actual ${money(p.value)}.</small></div>`;
   const clause=p.owner?`<div class="detail-stat"><small>DUEÑO</small><b>${esc(p.owner)}</b></div><div class="detail-stat"><small>CLÁUSULA</small><b>${money(p.buyoutClause)}</b>${p.clausePremiumAmount!=null?`<small>${money(p.clausePremiumAmount)} (${p.clausePremiumPct>0?'+':''}${p.clausePremiumPct?.toFixed(1)}%) vs valor liga</small>`:''}${p.clauseLockedUntil?`<small>${esc(lockCountdown(p.clauseLockedUntil))}</small>`:''}${p.shielded?'<small>Jugador protegido</small>':''}</div>`:'<div class="detail-stat"><small>ORIGEN</small><b>Mercado LALIGA</b></div>';
   const transactionRows=(p.transactions||[]).map(t=>`<div class="transaction-row"><div><b>${esc(t.operation||'Movimiento sin tipo confirmado')}</b><small>${esc(t.manager)}${t.otherManager?` ↔ ${esc(t.otherManager)}`:''} · Evento #${esc(t.type??'?')} · ${dateLabel(t.date)}</small></div><strong>${money(t.amount)}</strong></div>`).join('')||'<div class="chart-empty">No aparecen operaciones recientes para este jugador.</div>';
   const floor=rec.offerFloor,ceiling=rec.offerCeiling;
@@ -233,17 +340,20 @@ function renderPlayerDetail(p){
   const basis=rec.budgetBasis||{};
   const target=rec.offerTarget??rec.bidTarget??null;
   const sourceNote=`${offerSources}. El rango combina operaciones observadas, rendimiento y tendencia diaria.`;
-  const priceRange=ceiling==null?`<div class="range-box"><small>PUJA ORIENTATIVA</small><b>Sin recomendación de compra</b><span>${esc(rec.reason||'Faltan referencias comparables para proponer un importe.')}</span></div>`:`<div class="range-box ${floor>ceiling?'over-limit':''}"><small>${rec.recommended?'PUJA OBJETIVO · RANGO COMPETITIVO':'PRECIO FUERA DEL RANGO HABITUAL'}</small><b>${target!=null?`${money(target)} objetivo · `:''}${money(floor)} – ${money(ceiling)}</b><span>${esc(rec.reason||'Importe estimado con compras observadas y señales del jugador.')}</span><small class="bid-source-note">${esc(sourceNote)}</small></div>`;
-  const rows=(p.priceDays||[]).map(day=>`<tr><td>${shortDate(day.date)}</td><td>${day.value==null?'<span class="no-capture">Sin captura</span>':money(day.value)}</td><td class="${day.dailyChange==null?'':'price-delta '+(day.dailyChange>0?'trend-up':day.dailyChange<0?'trend-down':'')}">${day.dailyChange==null?'—':`${day.dailyChange>0?'+':''}${money(day.dailyChange)}`}</td></tr>`).join('');
+  const priceRange=ceiling==null?`<div class="range-box"><small>PUJA ORIENTATIVA</small><b>Sin recomendación de compra</b><span>${esc(rec.reason||'Faltan referencias comparables para proponer un importe.')}</span></div>`:`<div class="range-box ${floor>ceiling?'over-limit':''}"><small>${rec.recommended?'PUJA OBJETIVO · RANGO COMPETITIVO':'PRECIO FUERA DEL RANGO HABITUAL'}</small><b>${target!=null?`${moneyExact(target)} objetivo · `:''}${moneyExact(floor)} – ${moneyExact(ceiling)}</b><span>${esc(rec.reason||'Importe estimado con compras observadas y señales del jugador.')}</span><small class="bid-source-note">${esc(sourceNote)}</small></div>`;
+  const watchPanel=`<section class="detail-section watch-action-card"><div class="detail-section-head"><div><h3>Vigilar</h3><span class="section-subtitle">Acción concreta con los datos disponibles</span></div></div><p>${esc(watchAction)}</p></section>`;
+  const rows=(p.priceDays||[]).map(day=>`<tr><td>${shortDate(day.date)}</td><td>${day.value==null?'<span class="no-capture">Sin captura</span>':moneyExact(day.value)}</td><td class="${day.dailyChange==null?'':'price-delta '+(day.dailyChange>0?'trend-up':day.dailyChange<0?'trend-down':'')}">${day.dailyChange==null?'—':`${day.dailyChange>0?'+':''}${moneyExact(day.dailyChange)}`}</td></tr>`).join('');
   const daily=ff.dailyChange==null?'Sin cambio diario disponible':`${ff.dailyChange>0?'Subió':'Bajó'} ${money(Math.abs(ff.dailyChange))} en 24 h`;
   $('#modal-player-name').textContent=p.name;
   const recommendationPanel=ownedPlayer?'':`<section class="recommend-panel"><div class="recommend-title"><span class="decision ${rec.decision==='Recomendable'?'good':rec.decision==='No recomendable ahora'?'bad':''}">${esc(rec.decision||'Datos insuficientes')}</span><span>Confianza ${esc(rec.confidence||'Baja')}</span></div>${priceRange}<ul>${(rec.reasons||[]).slice(0,2).map(reason=>`<li>${esc(reason)}</li>`).join('')}</ul>${p.owner?`<div class="clause-advice">${rec.clauseActionable?`Cláusula disponible: ${money(p.buyoutClause)}.`:'Cláusula bloqueada o no confirmada.'}</div>`:''}</section>`;
-  $('#player-detail').innerHTML=`<div class="detail-player"><div class="player-art">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div class="detail-player-copy"><div class="detail-player-kicker"><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span><span>${esc(p.club)}</span></div><b>${number(p.points)} puntos · ${average(p.averagePoints)} media</b><small>${esc(p.status||'Estado n/d')} · ${esc(daily)}${ff.name?` · FF: ${esc(ff.name)}`:''}</small></div></div><div class="detail-stats"><div class="detail-stat"><small>PRECIO ACTUAL</small><b>${money(p.value)}</b><small>${ff.observedAt?`FF · ${esc(dateLabel(ff.observedAt))}`:'Tendencia diaria FF'}</small></div>${purchasePrice!=null?`<div class="detail-stat"><small>${ownedPlayer?'COSTE DE COMPRA':rivalPurchase?'COSTE ATRIBUIDO AL MANAGER':'PRECIO DE SALIDA'}</small><b>${money(purchasePrice)}</b><small>${ownedPlayer||rivalPurchase?esc(p.purchase?.confidence||ownedPlayer.purchase?.confidence||'Orientativo'):'Estimación del mercado'}</small></div>`:''}${salePrice!=null?`<div class="detail-stat"><small>PRECIO DE SALIDA</small><b>${money(salePrice)}</b></div>`:''}<div class="detail-stat price-extreme"><small>MÁXIMO · 30 DÍAS</small><b>${money(priceStats.high)}</b></div><div class="detail-stat price-extreme"><small>MÍNIMO · 30 DÍAS</small><b>${money(priceStats.low)}</b></div>${clause}</div>${recommendationPanel}<section class="detail-section investment-detail"><div class="detail-section-head"><div><h3>Inversión</h3><span class="section-subtitle">${purchasePrice==null?'Sin coste de compra atribuible':`Coste ${money(purchasePrice)} · precio actual ${money(p.value)}`}</span></div></div>${recoveryHtml}</section><section class="detail-section"><div class="detail-section-head"><div><h3>Valor y tendencia</h3><span class="section-subtitle">${priceStats.observedDays||0} precios · últimos 30 días</span></div><span>${p.history?.length||0} capturas locales</span></div>${historyChart(p.ffHistory,p.history)}</section><section class="detail-section"><div class="detail-section-head"><div><h3>Precio diario</h3><span class="section-subtitle">${Math.max(0,(priceStats.observedDays||0)-1)} cambios con dato</span></div></div><div class="price-log-wrap"><table class="price-log"><thead><tr><th>DÍA</th><th>VALOR</th><th>CAMBIO</th></tr></thead><tbody>${rows}</tbody></table></div></section><section class="detail-section"><div class="detail-section-head"><div><h3>Operaciones</h3><span class="section-subtitle">${stats.count||0} importes publicados</span></div><span>${stats.count||0}</span></div>${stats.count?`<div class="transaction-summary">Mediana ${money(stats.median)} · rango ${money(stats.q1)} – ${money(stats.q3)}</div>`:''}<div class="transaction-list">${transactionRows}</div></section>`;
+  $('#player-detail').innerHTML=`<div class="detail-player"><div class="player-art">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div class="detail-player-copy"><div class="detail-player-kicker"><span class="position-tag ${positionClass(p.position)}">${posCode[p.position]||'—'}</span><span>${esc(p.club)}</span></div><b>${number(p.points)} puntos · ${average(p.averagePoints)} media</b><small>${esc(p.status||'Estado n/d')} · ${esc(daily)}${ff.name?` · FF: ${esc(ff.name)}`:''}</small></div></div><div class="detail-stats"><div class="detail-stat"><small>PRECIO ACTUAL</small><b>${money(p.value)}</b><small>${ff.observedAt?`FF · ${esc(dateLabel(ff.observedAt))}`:'Tendencia diaria FF'}</small></div>${purchasePrice!=null?`<div class="detail-stat"><small>${ownedPlayer?'COSTE DE COMPRA':'COSTE ATRIBUIDO AL MANAGER'}</small><b>${money(purchasePrice)}</b><small>${esc(p.purchase?.confidence||ownedPlayer?.purchase?.confidence||'Orientativo')}</small></div>`:''}${saleStat}<div class="detail-stat price-extreme"><small>MÁXIMO · 30 DÍAS</small><b title="${moneyTitle(priceStats.high)}">${moneyExact(priceStats.high)}</b></div><div class="detail-stat price-extreme"><small>MÍNIMO · 30 DÍAS</small><b title="${moneyTitle(priceStats.low)}">${moneyExact(priceStats.low)}</b></div>${clause}</div>${recommendationPanel}${watchPanel}<section class="detail-section investment-detail"><div class="detail-section-head"><div><h3>Inversión</h3><span class="section-subtitle">${purchasePrice==null?'Sin coste de compra atribuible':`Coste ${money(purchasePrice)} · precio actual ${money(p.value)}`}</span></div></div>${recoveryHtml}</section><section class="detail-section"><div class="detail-section-head"><div><h3>Valor y tendencia</h3><span class="section-subtitle">${priceStats.observedDays||0} precios · últimos 30 días</span></div><span>${p.history?.length||0} capturas locales</span></div>${historyChart(p.ffHistory,p.history)}</section><section class="detail-section"><div class="detail-section-head"><div><h3>Precio diario</h3><span class="section-subtitle">${Math.max(0,(priceStats.observedDays||0)-1)} cambios con dato</span></div></div><div class="price-log-wrap"><table class="price-log"><thead><tr><th>DÍA</th><th>VALOR</th><th>CAMBIO</th></tr></thead><tbody>${rows}</tbody></table></div></section><section class="detail-section"><div class="detail-section-head"><div><h3>Operaciones</h3><span class="section-subtitle">${stats.count||0} importes publicados</span></div><span>${stats.count||0}</span></div>${stats.count?`<div class="transaction-summary">Mediana ${money(stats.median)} · rango ${money(stats.q1)} – ${money(stats.q3)}</div>`:''}<div class="transaction-list">${transactionRows}</div></section>`;
   wireHistoryTooltip();
 }
 
 async function loadDetailedPriceHistory(masterId,player){
   if(!player.ff?.playerId)return;
+  // Coaches use alphanumeric IDs (e.g. "e170"); the price endpoint only accepts numeric ones.
+  if(!/^\d+$/.test(String(player.ff.playerId)))return;
   const fetched=Date.parse(player.priceHistoryCachedAt||'');
   if(Number.isFinite(fetched)&&Date.now()-fetched<12*60*60*1000&&(player.priceStats30d?.observedDays||0)>=25)return;
   try{
@@ -277,7 +387,15 @@ function rivalBuySignal(player){
   if(premium<=0&&daily>0)return {icon:'✓',tone:'good',label:'Cláusula bajo el valor actual y precio al alza'};
   if(premium<=0)return {icon:'✓',tone:'good',label:'Cláusula igual o inferior al valor actual'};
   if(daily>0){const days=Math.ceil(premium/daily);return days<=7?{icon:'↗',tone:'watch',label:`Sobreprecio recuperable en ≈ ${days} días si mantiene la subida`}:{icon:'↗',tone:'watch',label:`Sube de precio; sobreprecio estimado en ≈ ${days} días`}}
+  const fall=fallingText(priceTrendOf(player));
+  if(fall)return fall.text.startsWith('≈')?{icon:'↘',tone:'watch',label:`Caída estimada: ${fall.text.toLowerCase()} · revisa el sobreprecio entonces`}:{icon:'×',tone:'bad',label:fall.text==='Baja, sin suelo claro'?'Baja sin suelo claro: sobreprecio sin estimación':'La caída no se frena: sobreprecio sin señal de giro'};
   return {icon:'×',tone:'bad',label:'Cláusula por encima del valor y precio sin subida diaria'};
+}
+
+function rivalBalanceText(manager){
+  if(!manager||manager.balance==null)return 'Saldo n/d';
+  const margin=manager.balanceMargin?` ±${money(manager.balanceMargin)}`:'';
+  return `${manager.balanceSource==='exacto'?'Saldo':'Saldo estimado'} ${money(manager.balance)}${margin}`;
 }
 
 function renderRivals(){
@@ -287,34 +405,43 @@ function renderRivals(){
     const players=r.roster||[];
     const direction=r.dailyValueChange>0?'up':r.dailyValueChange<0?'down':'flat';
     const daily=r.dailyValueChange==null?'Cambio diario n/d':`${r.dailyValueChange>0?'↑':r.dailyValueChange<0?'↓':'•'} ${money(Math.abs(r.dailyValueChange))} / día`;
-    return `<button type="button" class="manager-team-card ${r.isOwn?'own-manager':''}" data-manager-id="${esc(r.managerId)}" aria-label="Ver equipo de ${esc(r.name)}"><span class="rank-badge">${r.position??i+1}</span><span class="manager-card-main"><b>${esc(r.name)}${r.isOwn?'<em class="own-label">Tú</em>':''}</b><small>${number(r.teamPoints)} pts · ${players.length} jugadores · ${r.pricedPlayers??0}/${r.eligiblePlayers??players.length} con FF</small><span class="manager-card-value">${money(r.teamValue)} <small>valor de plantilla</small></span></span><span class="manager-card-metrics"><b class="team-value-delta ${direction}">${esc(daily)}</b><small>Ver equipo <span aria-hidden="true">→</span></small></span></button>`
+    return `<button type="button" class="manager-team-card ${r.isOwn?'own-manager':''}" data-manager-id="${esc(r.managerId)}" aria-label="Ver equipo de ${esc(r.name)}"><span class="rank-badge">${r.position??i+1}</span><span class="manager-card-main"><b>${esc(r.name)}${r.isOwn?'<em class="own-label">Tú</em>':''}</b><small>${number(r.teamPoints)} pts · ${players.length} jugadores · ${r.pricedPlayers??0}/${r.eligiblePlayers??players.length} con FF · ${esc(rivalBalanceText(r))}</small><span class="manager-card-value">${money(r.teamValue)} <small>valor de plantilla</small></span></span><span class="manager-card-metrics"><b class="team-value-delta ${direction}">${esc(daily)}</b><small>Ver equipo <span aria-hidden="true">→</span></small></span></button>`
   }).join('')||'<div class="empty-state">No hay equipos de liga.</div>';
   $('#rival-list').querySelectorAll('[data-manager-id]').forEach(card=>card.addEventListener('click',()=>{const manager=(data.rivals||[]).find(row=>String(row.managerId)===card.dataset.managerId);if(manager?.isOwn)location.hash='#plantilla';else openManagerModal(card.dataset.managerId)}));
 }
 
-function openManagerModal(managerId){
+function openManagerModal(managerId,trend=null){
   const manager=(data?.rivals||[]).find(row=>String(row.managerId)===String(managerId));if(!manager)return;
   if(manager.isOwn){location.hash='#plantilla';return}
   const modal=$('#manager-modal'),root=$('#manager-modal-detail'),roster=manager.roster||[];
+  const activeTrend=trend||$('#manager-modal-trend')?.value||'all';
   const daily=manager.dailyValueChange,trendClass=daily==null?'muted':daily>0?'trend-up':daily<0?'trend-down':'muted';
   $('#manager-modal-name').textContent=manager.name;
   const groups=['Portero','Defensa','Medio','Delantero','Entrenador'];
+  const modalTrend=()=>activeTrend;
   const groupHtml=groups.map(position=>{
-    const players=roster.filter(p=>p.position===position&&trendMatches(p,$('#manager-trend-filter')?.value||'all'));
+    const players=roster.filter(p=>p.position===position&&trendMatches(p,modalTrend()));
     if(!players.length)return '';
-    return `<section class="manager-roster-group"><h3><span class="position-tag ${positionClass(position)}">${posCode[position]||'—'}</span>${position==='Entrenador'?'Entrenadores':`${position}${players.length===1?'':'s'}`}<small>${players.length}</small></h3><div class="manager-modal-player-grid">${players.map(p=>{
+    return `<section class="manager-roster-group" data-position="${esc(position)}"><h3><span class="position-tag ${positionClass(position)}">${posCode[position]||'—'}</span>${position==='Entrenador'?'Entrenadores':`${position}${players.length===1?'':'s'}`}<small>${players.length}</small></h3><div class="manager-modal-player-grid">${players.map(p=>{
       const signal=rivalBuySignal(p),change=p.dailyChange==null?'FF n/d':`${p.dailyChange>0?'↑':p.dailyChange<0?'↓':'•'} ${money(Math.abs(p.dailyChange))} / día`;
-      const clause=p.buyoutClause==null?'Sin cláusula':`${money(p.buyoutClause)} · ${p.shielded?'Protegido':p.clauseLockedUntil?lockCountdown(p.clauseLockedUntil):'Disponible'}`;
+      const clause=p.buyoutClause==null?'Sin cláusula':`${money(p.buyoutClause)} · ${p.shielded?'Protegido':p.clauseLockedUntil?countdown(p.clauseLockedUntil,'Disponible ahora','Sin fecha'):'Disponible'}`;
       const investment=investmentData(p);
       return `<article class="manager-modal-player" role="button" tabindex="0" data-rival-player="${esc(p.masterId)}" data-manager-id="${esc(manager.managerId)}" aria-label="Abrir ficha de ${esc(p.name)}"><div class="manager-modal-player-head"><div class="mini-portrait">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div class="manager-modal-player-name"><b>${esc(p.name)}</b><small>${esc(p.club||'Club n/d')} · ${esc(p.position)}</small></div>${watchButton(p.masterId)}</div><div class="manager-modal-player-value"><b>${money(p.value)}</b><span class="${p.dailyChange==null?'muted':p.dailyChange>=0?'trend-up':'trend-down'}">${esc(change)}</span></div><div class="manager-modal-player-stats"><span>${number(p.points)} pts</span><span>Media ${average(p.averagePoints)}</span><span>${p.probability==null?'Titularidad n/d':`${number(p.probability)}% titularidad`}</span></div><div class="manager-modal-player-bottom"><span class="manager-modal-clause"><small>CLÁUSULA</small><b>${esc(clause)}</b></span><span class="manager-player-investment"><small>${investment?'P/L ESTIMADO':'P/L'}</small>${investment?investmentProfit(p):'<b class="investment-profit unknown">n/d</b>'}</span><span class="buy-signal ${signal.tone}" title="${esc(signal.label)}">${signal.icon}</span></div>${investment?`<small class="manager-investment-note">Compra ${money(investment.cost)} · actual ${money(investment.current)} · ${investment.confidence==='Confirmada por ti'?'coste confirmado':'coste inferido de actividad'}</small>`:'<small class="manager-investment-note">Sin compra atribuible a este manager en la actividad cargada.</small>'}</article>`
     }).join('')}</div></section>`
   }).join('');
-  root.innerHTML=`<section class="manager-overview"><article><small>VALOR DE PLANTILLA</small><b>${money(manager.teamValue)}</b></article><article><small>CAMBIO DIARIO DEL EQUIPO</small><b class="${trendClass}">${daily==null?'n/d':`${daily>0?'↑':'↓'} ${money(Math.abs(daily))}`}</b><em>Estimado con precios FF visibles</em></article><article><small>LIGA</small><b>${number(manager.teamPoints)} puntos · puesto ${manager.position??'n/d'}</b><em>${roster.length} jugadores · saldo rival no disponible</em></article></section><p class="manager-modal-note">El coste usa la actividad más reciente vinculada al manager; la API no confirma si compró o vendió. El P/L aparece por jugador. Toca una ficha para ver el detalle.</p><div class="manager-modal-roster">${groupHtml||'<div class="empty-state">No hay jugadores para este filtro.</div>'}</div>`;
+  const toolbar=`<div class="manager-modal-toolbar"><div class="manager-tabs">${[['all',`Todos <span>${roster.length}</span>`],...groups.map(position=>[position,`${esc(position)} <span>${roster.filter(p=>p.position===position).length}</span>`])].map(([key,label],index)=>`<button type="button" class="manager-tab ${index===0?'active':''}" data-manager-tab="${esc(key)}">${label}</button>`).join('')}</div><label class="manager-filter">FILTRO <select id="manager-modal-trend"><option value="all"${activeTrend==='all'?' selected':''}>Todas las tendencias</option><option value="up"${activeTrend==='up'?' selected':''}>Solo subidas</option><option value="down"${activeTrend==='down'?' selected':''}>Solo bajadas</option></select></label></div>`;
+  root.innerHTML=`${toolbar}<section class="manager-overview"><article><small>VALOR DE PLANTILLA</small><b>${money(manager.teamValue)}</b></article><article><small>CAMBIO EN 24 H</small><b class="${trendClass}">${daily==null?'n/d':`${daily>0?'↑':'↓'} ${money(Math.abs(daily))}`}</b><em>${esc(manager.dailyValueSource||'Estimado con precios FF visibles')}</em></article><article><small>LIGA</small><b>${number(manager.teamPoints)} puntos · puesto ${manager.position??'n/d'}</b><em>${roster.length} jugadores · ${esc(rivalBalanceText(manager))}</em></article></section><p class="manager-modal-note">El coste usa la actividad más reciente vinculada al manager; la API no confirma si compró o vendió. El P/L aparece por jugador. Toca una ficha para ver el detalle. El saldo del rival no lo publica LaLiga: se reconstruye desde la actividad (presupuesto inicial + movimientos − subidas de cláusula + recompensas), así que es una estimación.</p><div class="manager-modal-roster">${groupHtml||'<div class="empty-state">No hay jugadores para este filtro.</div>'}</div>`;
   root.querySelectorAll('[data-rival-player]').forEach(card=>{
     card.addEventListener('click',event=>{if(event.target.closest('.watch-toggle'))return;modal.close();openPlayer(card.dataset.rivalPlayer,card.dataset.managerId)});
     card.addEventListener('keydown',event=>{if(event.target.closest('.watch-toggle'))return;if(event.key==='Enter'||event.key===' '){event.preventDefault();modal.close();openPlayer(card.dataset.rivalPlayer,card.dataset.managerId)}})
   });
-  wireWatchButtons('#manager-modal-detail');modal.showModal();
+  root.querySelectorAll('[data-manager-tab]').forEach(button=>button.addEventListener('click',()=>{
+    root.querySelectorAll('[data-manager-tab]').forEach(tab=>tab.classList.toggle('active',tab===button));
+    const tab=button.dataset.managerTab;
+    root.querySelectorAll('.manager-roster-group').forEach(section=>{section.hidden=tab!=='all'&&section.dataset.position!==tab});
+  }));
+  root.querySelector('#manager-modal-trend')?.addEventListener('change',()=>openManagerModal(manager.managerId));
+  wireWatchButtons('#manager-modal-detail');if(!modal.open)modal.showModal();
 }
 function dateLabel(value){const d=new Date(value);return Number.isNaN(d.getTime())?'Fecha n/d':d.toLocaleString('es-ES',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})}
 function activityKey(row){return [row.playerMasterId,row.type,row.date,row.managerId,row.otherManagerId,row.amount].map(value=>String(value??'')).join('|')}
@@ -423,12 +550,21 @@ function renderBuilder(){
   const ranked=[...selected].filter(p=>p.position!=='Entrenador'&&p.available!==false&&p.probability!==0).sort((a,b)=>captainScore(b)-captainScore(a));
   const suggestion=ranked[0]&&captainScore(ranked[0])>0?ranked[0]:null;
   if(!captainId||!selectedIds.includes(captainId))captainId=suggestion?.id||null;
-  $('#pitch-rows').innerHTML=rows.map(([pos,count])=>`<div class="pitch-row ${count>=5?'crowded':''}">${Array.from({length:count},(_,i)=>{
-    const index=rows.find(r=>r[0]===pos)[2]+i;const p=playerById(selectedIds[index]);
-    return `<div class="pitch-slot ${p?'filled':'empty'}" data-index="${index}" data-position="${pos}" ${p?`data-player-id="${esc(p.id)}" data-master-id="${esc(p.masterId)}" role="button" tabindex="0" aria-label="Abrir ficha de ${esc(p.name)}"`:''} title="${p?`${esc(p.name)} · arrastra para mover`:`Arrastra un ${pos.toLowerCase()} aquí`}" draggable="${p?'true':'false'}">${p?`<div class="player-chip">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback chip-fallback">${esc(initials(p.name))}</span></div>${captainId===p.id?'<span class="captain-star selected" title="Capitán" aria-label="Capitán">★</span>':''}<span class="pitch-name">${esc(p.name)}</span><span class="pitch-price" aria-label="Valor ${money(p.value)}">${money(p.value).replace(' €','')}<span class="pitch-currency"> €</span></span>${pitchMetric(p)}`:'<span class="player-chip">+</span><span class="pitch-name">'+pos+'</span>'}</div>`
-  }).join('')}</div>`).join('');
-  const xi=new Set(selectedIds);const groups=['Portero','Defensa','Medio','Delantero','Entrenador'];
-  $('#bench-list').innerHTML=groups.map(position=>{const roster=data.roster.filter(p=>p.position===position&&trendMatches(p,$('#bench-trend-filter')?.value||'all')).sort((a,b)=>a.name.localeCompare(b.name,'es'));if(!roster.length)return '';return `<section class="bench-group"><div class="bench-group-title">${esc(position)} <span>${roster.length}</span></div>${roster.map(p=>`<div class="bench-player ${xi.has(p.id)?'in-xi':''}" role="button" tabindex="0" aria-label="Abrir ficha de ${esc(p.name)}; arrastra para cambiar su posición" title="Abre la ficha · arrastra para alinear" draggable="true" data-player-id="${esc(p.id)}"><div class="mini-portrait">${portrait(p.image,p.name,'',p.clubImage)}<span class="portrait-fallback">${esc(initials(p.name))}</span></div><div class="bench-info"><div class="bench-player-title"><b>${esc(p.name)}</b>${p.dailyChange==null?'':`<em class="${p.dailyChange>0?'trend-up':p.dailyChange<0?'trend-down':'muted'}">${p.dailyChange>0?'↑':'↓'} ${money(Math.abs(p.dailyChange))}</em>`}${watchButton(p.masterId)}${investmentProfit(p)}</div><small>${p.probability==null?'Titularidad n/d':`${p.probability}% titularidad`}${p.id===captainId?' · CAPITÁN':''}</small></div><div class="bench-value">${money(p.value)}<small>${number(p.points)} pts</small>${p.position!=='Entrenador'&&!xi.has(p.id)?`<button type="button" class="reserve-toggle ${reserveIds[p.position]===p.id?'selected':''}" data-reserve-player="${esc(p.id)}" data-reserve-position="${esc(p.position)}">${reserveIds[p.position]===p.id?'✓ Reserva':'+ Reserva'}</button>`:''}</div></div>`).join('')}</section>`}).join('');
+  $('#pitch-rows').innerHTML=LineupBoard.field({rows,
+    playerAt:(index)=>playerById(selectedIds[index]),
+    metricAt:(player)=>player?pitchMetric(player):'', captainId});
+  const xi=new Set(selectedIds);
+  $('#bench-list').innerHTML=LineupBoard.bench({
+    groups:['Portero','Defensa','Medio','Delantero','Entrenador'].map(position=>({
+      position, captainId,
+      players:data.roster.filter(p=>p.position===position&&trendMatches(p,$('#bench-trend-filter')?.value||'all'))
+        .sort((a,b)=>a.name.localeCompare(b.name,'es')),
+    })),
+    inXI:xi, watchButton,
+    trendMatches:(player)=>trendMatches(player,$('#bench-trend-filter')?.value||'all'),
+    investment:(player)=>investmentProfit(player),
+    reserve:(player)=>`<button type="button" class="reserve-toggle ${reserveIds[player.position]===player.id?'selected':''}" data-reserve-player="${esc(player.id)}" data-reserve-position="${esc(player.position)}">${reserveIds[player.position]===player.id?'✓ Reserva':'+ Reserva'}</button>`,
+  });
   const suggestedPlayer=suggestion?.name||'Aún no hay candidato claro';const chosen=playerById(captainId);
   $('#captain-recommendation').innerHTML=`<span class="captain-medal">★</span><div><b>${chosen?`Capitán Premium: ${esc(chosen.name)}`:`Sugerencia: ${esc(suggestedPlayer)}`}</b><small>${chosen?captainReason(chosen):'Faltan datos de titularidad o media para elegir capitán.'}</small></div>${suggestion?`<button type="button" class="text-button" id="set-suggested-captain">Usar sugerencia</button>`:''}`;
   const pitchHint=$('.pitch-hint');if(pitchHint){const missing={};for(const [pos,count,offset] of rows){for(let i=0;i<count;i++)if(!selectedIds[offset+i])missing[pos]=(missing[pos]||0)+1}const position=Object.keys(missing)[0],candidates=(data?.market||[]).filter(p=>p.position===position&&p.bidGuidance?.recommended).sort((a,b)=>(a.asking??a.value??0)-(b.asking??b.value??0)).slice(0,2);pitchHint.innerHTML=Object.keys(missing).length?`<span class="hint-reason">Falta ${Object.entries(missing).map(([name,count])=>`${count} ${esc(name.toLowerCase())}`).join(' · ')} para completar tu XI.</span>${candidates.map(p=>`<button type="button" class="pitch-candidate" data-candidate-id="${esc(p.masterId)}">${esc(p.name)} · ${money(p.asking??p.value)}</button>`).join('')}`:'<span class="hint-reason">Once completo. Compara titularidad y puntos para elegir el mejor.</span>';pitchHint.querySelectorAll('.pitch-candidate').forEach(button=>button.addEventListener('click',()=>openPlayer(button.dataset.candidateId)))}
@@ -495,12 +631,12 @@ async function saveDraft(){
   catch(err){toast(err.message)}
 }
 
-$('#pitch-metric').addEventListener('change',renderBuilder);$('#bench-trend-filter').addEventListener('change',renderBuilder);$('#market-trend-filter').addEventListener('change',renderMarket);$('#radar-trend-filter').addEventListener('change',()=>{radarVisible=12;renderClauseRadar()});$('#sell-trend-filter').addEventListener('change',renderSales);$('#favorites-trend-filter').addEventListener('change',renderFavorites);$('#manager-trend-filter').addEventListener('change',renderRivals);$('#refresh').addEventListener('click',()=>loadDashboard(true));$('#optimize').addEventListener('click',()=>useRecommended());$('#save-draft').addEventListener('click',saveDraft);$('#activity-more').addEventListener('click',loadMoreActivity);$('#formation').addEventListener('change',()=>{const next=$('#formation').value;selectedIds=repackForFormation(currentFormation,next);currentFormation=next;renderBuilder();$('#draft-status').textContent='Formación modificada · pendiente de guardar'});$('#market-search').addEventListener('input',renderMarket);$('#position-filter').addEventListener('change',renderMarket);$('#market-sort').addEventListener('change',renderMarket);
-$('#radar-more').addEventListener('click',()=>{radarVisible+=12;renderClauseRadar()});
+$('#pitch-metric').addEventListener('change',renderBuilder);$('#bench-trend-filter').addEventListener('change',renderBuilder);$('#market-trend-filter').addEventListener('change',()=>withViewTransition(renderMarket));$('#radar-trend-filter').addEventListener('change',()=>withViewTransition(()=>{radarVisible=12;renderClauseRadar()}));$('#radar-group-filter').addEventListener('change',()=>withViewTransition(()=>{radarVisible=12;renderClauseRadar()}));$('#sell-trend-filter').addEventListener('change',()=>withViewTransition(renderSales));$('#favorites-trend-filter').addEventListener('change',()=>withViewTransition(renderFavorites));$('#manager-trend-filter').addEventListener('change',renderRivals);$('#refresh').addEventListener('click',()=>loadDashboard(true));$('#optimize').addEventListener('click',()=>useRecommended());$('#save-draft').addEventListener('click',saveDraft);$('#activity-more').addEventListener('click',loadMoreActivity);$('#formation').addEventListener('change',()=>{const next=$('#formation').value;selectedIds=repackForFormation(currentFormation,next);currentFormation=next;renderBuilder();$('#draft-status').textContent='Formación modificada · pendiente de guardar'});$('#market-search').addEventListener('input',()=>withViewTransition(renderMarket));$('#position-filter').addEventListener('change',()=>withViewTransition(renderMarket));$('#market-sort').addEventListener('change',()=>withViewTransition(renderMarket));$('#theme-toggle')?.addEventListener('click',()=>{const next=currentTheme()==='light'?'dark':'light';withViewTransition(()=>applyTheme(next))});
+$('#radar-more').addEventListener('click',()=>withViewTransition(()=>{radarVisible+=12;renderClauseRadar()}));
 
 $('#modal-close').addEventListener('click',()=>$('#player-modal').close());$('#player-modal').addEventListener('click',event=>{if(event.target===$('#player-modal'))$('#player-modal').close()});
 $('#manager-modal-close').addEventListener('click',()=>$('#manager-modal').close());$('#manager-modal').addEventListener('click',event=>{if(event.target===$('#manager-modal'))$('#manager-modal').close()});
-document.querySelectorAll('.nav-item').forEach(item=>item.addEventListener('click',()=>{document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));item.classList.add('active')}));
+document.querySelectorAll('.nav-item').forEach(item=>item.addEventListener('click',()=>{document.querySelectorAll('.nav-item').forEach(n=>{n.classList.remove('active');n.removeAttribute('aria-current')});item.classList.add('active');item.setAttribute('aria-current','true');if(item.getAttribute('href')?.startsWith('#'))navLockUntil=Date.now()+700}));
 function fixtureMetric(player){
   const mode=$('#fixture-metric')?.value||'form';
   if(mode==='market')return `<span class="fixture-metric"><b>${money(player.value)}</b><em class="${player.dailyChange>0?'trend-up':player.dailyChange<0?'trend-down':'muted'}">${player.dailyChange==null?'Cambio n/d':`${player.dailyChange>0?'↑':player.dailyChange<0?'↓':'•'} ${money(Math.abs(player.dailyChange))}/día`}</em></span>`;
@@ -513,8 +649,7 @@ function fixturePlayer(player,index){
   return `<button class="fixture-player" type="button" data-fixture-slug="${esc(player.slug||'')}" data-fixture-master="${esc(player.masterId||'')}" style="--fx:${located?Math.min(89,Math.max(11,x)):20+(index%4)*20}%;--fy:${located?Math.min(88,Math.max(12,y)):fallbackY}%"><span class="fixture-portrait">${portrait(player.image,player.name)}<span class="portrait-fallback">${esc(initials(player.name))}</span></span><b>${esc(player.name)}</b>${fixtureMetric(player)}</button>`;
 }
 function fixturePitch(name,badge,players,bench,complete){
-  const sorted=[...players].sort((a,b)=>Number.parseFloat(a.y||'0')-Number.parseFloat(b.y||'0'));
-  return `<div class="fixture-team"><h3>${badge?`<img src="${esc(badge)}" alt="">`:''}${esc(name)} <small class="${complete?'':'fixture-incomplete'}">${sorted.length}/11 probables${complete?'':' · fuente incompleta'}</small></h3><div class="fixture-team-layout"><div class="fixture-pitch">${sorted.length?sorted.map(fixturePlayer).join(''):'<div class="fixture-empty">Once probable todavía no disponible</div>'}</div><aside class="fixture-bench"><h4>Sustitutos <span>${bench.length}</span></h4><div class="fixture-bench-list">${bench.map(p=>`<button class="fixture-sub" type="button" data-fixture-slug="${esc(p.slug||'')}" data-fixture-master="${esc(p.masterId||'')}"><span class="fixture-sub-photo">${portrait(p.image,p.name)}<span class="portrait-fallback">${esc(initials(p.name))}</span></span><span><b>${esc(p.name)}</b>${fixtureMetric(p)}</span></button>`).join('')||'<small>Sin sustitutos publicados</small>'}</div></aside></div></div>`;
+  return LineupBoard.side({name,badge,xi:players,bench,complete,metricAt:fixtureMetric});
 }
 function openFixturePlayer(player){
   if(player?.masterId){openPlayer(player.masterId);return}
@@ -524,11 +659,13 @@ function openFixturePlayer(player){
 }
 function renderFixtures(){
   const fixtures=data?.fixtures||[],tabs=$('#fixture-tabs'),detail=$('#fixture-detail');if(!tabs||!detail)return;
-  $('#fixtures-count').textContent=`${fixtures.length} partidos`;
+  const next=(data.nextFixtures||[])[0];
+  $('#fixtures-count').textContent=`${fixtures.length} partidos${next?` · próximo ${esc(next.kickoffCountdown)}`:''}`;
   if(!fixtures.length){detail.innerHTML='<div class="empty-state">Los próximos onces probables aún no están disponibles.</div>';tabs.innerHTML='';return}
   selectedFixture=Math.min(selectedFixture,fixtures.length-1);
   tabs.innerHTML=fixtures.map((match,index)=>`<button class="fixture-tab ${index===selectedFixture?'active':''}" type="button" data-fixture-index="${index}"><span>${esc(match.home)} · ${esc(match.away)}</span><small>${match.kickoff?new Date(match.kickoff.replace(' ','T')).toLocaleString('es-ES',{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):'Fecha pendiente'}</small></button>`).join('');
-  const match=fixtures[selectedFixture];detail.innerHTML=`<div class="fixture-score"><span>${esc(match.home)}</span><b>VS</b><span>${esc(match.away)}</span></div><div class="fixture-pitches">${fixturePitch(match.home,match.homeBadge,match.homeXI||[],match.homeBench||[],match.homeComplete)}${fixturePitch(match.away,match.awayBadge,match.awayXI||[],match.awayBench||[],match.awayComplete)}</div>`;
+  const match=fixtures[selectedFixture];
+  detail.innerHTML=`<div class="fixture-score"><span>${esc(match.home)}</span><b>VS</b><span>${esc(match.away)}</span></div><div class="fixture-kickoff">${match.kickoffAt?`<span data-countdown="${esc(match.kickoffAt)}" data-expired="Comenzado" data-invalid="Sin hora confirmada">${esc(match.kickoffCountdown)}</span>`:'Sin hora confirmada'}</div><div class="fixture-pitches">${fixturePitch(match.home,match.homeBadge,match.homeXI||[],match.homeBench||[],match.homeComplete)}${fixturePitch(match.away,match.awayBadge,match.awayXI||[],match.awayBench||[],match.awayComplete)}</div>`;
   tabs.querySelectorAll('[data-fixture-index]').forEach(button=>button.addEventListener('click',()=>{selectedFixture=Number(button.dataset.fixtureIndex);renderFixtures()}));
   detail.querySelectorAll('[data-fixture-slug]').forEach(button=>button.addEventListener('click',()=>{const players=[...(match.homeXI||[]),...(match.awayXI||[]),...(match.homeBench||[]),...(match.awayBench||[])];openFixturePlayer(players.find(p=>p.slug===button.dataset.fixtureSlug&&String(p.masterId||'')===button.dataset.fixtureMaster))}));
 }
@@ -537,5 +674,19 @@ let searchTimer;
 $('#global-search')?.addEventListener('input',event=>{clearTimeout(searchTimer);const query=event.target.value.trim(),panel=$('#global-results');panel.hidden=true;if(query.length<2)return;searchTimer=setTimeout(async()=>{try{const response=await fetch(`/api/search?q=${encodeURIComponent(query)}`),result=await response.json();if($('#global-search').value.trim()!==query)return;panel.innerHTML=(result.items||[]).map((item,index)=>`<button type="button" data-search-index="${index}"><b>${esc(item.name)}</b><small>${esc(item.detail)}</small></button>`).join('')||'<span class="search-empty">Sin resultados</span>';panel.hidden=false;panel.querySelectorAll('[data-search-index]').forEach(button=>button.addEventListener('click',()=>{const item=result.items[Number(button.dataset.searchIndex)];panel.hidden=true;$('#global-search').value='';if(item.type==='player')openPlayer(item.id);else if(item.type==='manager'){location.hash='#rivales';openManagerModal(item.id)}else{location.hash='#mercado';$('#market-search').value=item.name;renderMarket()}}))}catch{panel.hidden=true}},180)});
 document.addEventListener('click',event=>{if(!event.target.closest('.global-search'))$('#global-results').hidden=true});
 setInterval(()=>{if(document.visibilityState==='visible'&&!dashboardLoading)loadDashboard(true,true)},5*60*1000);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&data&&Date.now()-new Date(data.updatedAt).getTime()>5*60*1000)loadDashboard(true,true)});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&data&&serverNow()-Date.parse(data.updatedAt)>5*60*1000)loadDashboard(true,true)});
+function navEntries(){return [...document.querySelectorAll('.nav-item[href^="#"]')].map(item=>({item,section:document.getElementById(item.getAttribute('href').slice(1))})).filter(entry=>entry.section)}
+function syncSidebarToScroll(){
+  if(Date.now()<navLockUntil)return;
+  const entries=navEntries();if(!entries.length)return;
+  const threshold=window.innerHeight*0.3;let current=entries[0];
+  for(const entry of entries){if(entry.section.getBoundingClientRect().top<=threshold)current=entry;else break}
+  if(window.innerHeight+window.scrollY>=document.documentElement.scrollHeight-8)current=entries[entries.length-1];
+  entries.forEach(entry=>{entry.item.classList.toggle('active',entry===current);if(entry===current)entry.item.setAttribute('aria-current','true');else entry.item.removeAttribute('aria-current')});
+}
+function syncSidebar(){const id=location.hash.slice(1)||'inicio';const entries=navEntries();const entry=entries.find(e=>e.item.getAttribute('href')===`#${id}`);if(entry){navLockUntil=Date.now()+700;entries.forEach(e=>{e.item.classList.toggle('active',e===entry);if(e===entry)e.item.setAttribute('aria-current','true');else e.item.removeAttribute('aria-current')})}else syncSidebarToScroll()}
+window.addEventListener('hashchange',syncSidebar);
+window.addEventListener('scroll',syncSidebarToScroll,{passive:true});
+window.addEventListener('resize',syncSidebarToScroll);
+syncSidebar();syncSidebarToScroll();
 showCachedDashboard();loadDashboard();

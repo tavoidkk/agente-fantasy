@@ -3,35 +3,53 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#11111a">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0d16">
   <title>Fantasy Advisor · LALIGA</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,700;9..40,800&family=Space+Grotesk:wght@500;600;700&display=swap">
   <link rel="stylesheet" href="/styles.css">
+  <script>try{var t=localStorage.getItem('fantasy-advisor-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+  <script defer src="/lineup-board.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
   <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite" aria-busy="true">
-    <div class="loading-card"><span class="loading-spinner" aria-hidden="true"></span><b id="loading-title">Preparando tu equipo</b><small id="loading-message">Cargando los datos más recientes…</small></div>
+    <div class="loading-card"><span class="loading-spinner" aria-hidden="true"></span><b id="loading-title">Preparando tu equipo</b><small id="loading-message">Cargando los datos más recientes…</small><span class="loading-bar" aria-hidden="true"><i></i></span></div>
   </div>
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="#inicio" aria-label="Fantasy Advisor inicio">
         <span class="brand-mark">F<span>+</span></span>
-        <span><b>FANTASY</b><small>ADVISOR</small></span>
+        <span class="brand-copy"><b>FANTASY</b><small>ADVISOR</small></span>
       </a>
-      <div class="side-label">MENÚ</div>
-      <nav class="nav-list">
-        <a class="nav-item active" href="#inicio"><span class="nav-icon">◈</span> Resumen</a>
-        <a class="nav-item" href="#plantilla"><span class="nav-icon">♟</span> Mi plantilla</a>
-        <a class="nav-item" href="#partidos"><span class="nav-icon">◉</span> Próximos partidos</a>
-        <a class="nav-item" href="#mercado"><span class="nav-icon">↗</span> Mercado</a>
-        <a class="nav-item" href="#radar-clausulas"><span class="nav-icon">⌕</span> Clausulazos</a>
-        <a class="nav-item" href="#ventas"><span class="nav-icon">↓</span> Ventas</a>
-        <a class="nav-item" href="#favoritos"><span class="nav-icon">★</span> Favoritos</a>
-        <a class="nav-item" href="#rivales"><span class="nav-icon">◎</span> Managers</a>
-        <a class="nav-item" href="#actividad"><span class="nav-icon">◷</span> Actividad</a>
-        <a class="nav-item" href="/conectar"><span class="nav-icon">↪</span> Cuenta y liga</a>
+      <nav class="nav-list" aria-label="Secciones del panel">
+        <div class="nav-group">
+          <div class="side-label">TU EQUIPO</div>
+          <a class="nav-item active" href="#inicio" aria-current="true"><span class="nav-icon">◈</span> <span class="nav-text">Resumen</span></a>
+          <a class="nav-item" href="#plantilla"><span class="nav-icon">♟</span> <span class="nav-text">Mi plantilla</span></a>
+        </div>
+        <div class="nav-group">
+          <div class="side-label">DECIDIR</div>
+          <a class="nav-item" href="#mercado"><span class="nav-icon">↗</span> <span class="nav-text">Mercado</span></a>
+          <a class="nav-item" href="#ofertas"><span class="nav-icon">⇩</span> <span class="nav-text">Ofertas recibidas</span></a>
+        </div>
+        <div class="nav-group">
+          <div class="side-label">VIGILAR</div>
+          <a class="nav-item" href="#radar-clausulas"><span class="nav-icon">⌕</span> <span class="nav-text">Clausulazos</span></a>
+          <a class="nav-item" href="#ventas"><span class="nav-icon">↓</span> <span class="nav-text">Ventas</span></a>
+          <a class="nav-item" href="#favoritos"><span class="nav-icon">★</span> <span class="nav-text">Favoritos</span></a>
+        </div>
+        <div class="nav-group">
+          <div class="side-label">LA LIGA</div>
+          <a class="nav-item" href="#partidos"><span class="nav-icon">◉</span> <span class="nav-text">Próximos partidos</span></a>
+          <a class="nav-item" href="#rivales"><span class="nav-icon">◎</span> <span class="nav-text">Managers</span></a>
+          <a class="nav-item" href="#actividad"><span class="nav-icon">◷</span> <span class="nav-text">Actividad</span></a>
+        </div>
       </nav>
       <div class="sidebar-bottom">
+        <a class="nav-item account-link" href="/conectar"><span class="nav-icon">↪</span> <span class="nav-text">Cuenta y liga</span></a>
         <div class="connection"><span class="live-dot"></span><div><b>LALIGA conectada</b><small>Sesión local y privada</small></div></div>
         <div class="read-only"><span>▣</span> MODO SOLO LECTURA</div>
         <div class="side-foot">Tus credenciales permanecen<br>en tu dispositivo.</div>
@@ -41,19 +59,21 @@
     <main class="main-content">
       <header class="topbar">
         <div class="breadcrumb">FANTASY ADVISOR <span>/</span> <b id="league-name">Mi liga</b></div>
-        <div class="top-actions"><div class="global-search"><input id="global-search" type="search" placeholder="Buscar jugador, club o manager…" aria-label="Búsqueda global" autocomplete="off"><div id="global-results" class="global-results" hidden></div></div><div class="sync-state"><span class="live-dot"></span> Datos sincronizados</div><button id="refresh" class="icon-button" title="Actualizar datos" aria-label="Actualizar">⟳</button><div class="avatar">GV</div></div>
+        <div class="top-actions"><div class="global-search"><input id="global-search" type="search" placeholder="Buscar jugador, club o manager…" aria-label="Búsqueda global" autocomplete="off"><div id="global-results" class="global-results" hidden></div></div><div class="sync-state"><span class="live-dot"></span> Datos sincronizados</div><button id="theme-toggle" class="icon-button" type="button" title="Cambiar tema claro u oscuro" aria-label="Cambiar tema">◐</button><button id="refresh" class="icon-button" title="Actualizar datos" aria-label="Actualizar">⟳</button><div class="avatar">GV</div></div>
       </header>
 
       <section id="inicio" class="page-section">
         <div class="hero-row">
-          <div><div class="eyebrow"><span></span> TU CENTRO DE CONTROL</div><h1>Hola, <span id="hero-manager-name">manager</span><span class="accent">.</span></h1><p class="hero-sub">Tu liga y tu equipo, en un solo lugar.</p></div>
+          <div class="hero-copy"><div class="eyebrow"><span></span> TU CENTRO DE CONTROL</div><h1>Hola, <span id="hero-manager-name">manager</span><span class="accent">.</span></h1><p class="hero-sub">Tu liga y tu equipo, en un solo lugar.</p></div>
           <div class="week-pill"><span class="week-ball">⚽</span><span><b>Tu equipo, al día</b><small id="updated-at">Actualizando información…</small></span></div>
         </div>
         <div id="error-banner" class="error-banner hidden"></div>
-        <div class="dashboard-grid"><article class="movement-card"><div class="movement-head"><small>ÚLTIMOS MOVIMIENTOS</small><span>◷</span></div><div id="overview-activity-list" class="movement-list"></div><a class="movement-more" href="#actividad">Ver más <span aria-hidden="true">→</span></a></article><div class="dashboard-kpis"><a class="overview-card" href="#rivales"><small>POSICIÓN EN LA LIGA</small><strong id="overview-position">—</strong><span>Ver managers →</span></a><a class="overview-card" href="#plantilla"><small>VALOR DEL EQUIPO</small><strong id="overview-value">—</strong><span>Ver plantilla →</span></a><a class="overview-card" href="#partidos"><small>PUNTOS DE JORNADA</small><strong id="overview-points">—</strong><span>Ver partidos →</span></a><a class="overview-card" href="#mercado"><small>MERCADO ACTIVO</small><strong id="overview-market">—</strong><span>Explorar fichajes →</span></a><div class="balance-strip"><span>SALDO DISPONIBLE</span><strong id="balance">—</strong></div></div></div>
+        <div class="dashboard-grid"><article class="movement-card"><div class="movement-head"><small>ÚLTIMOS MOVIMIENTOS</small><span aria-hidden="true">◷</span></div><div id="overview-activity-list" class="movement-list"></div><a class="movement-more" href="#actividad">Ver más <span aria-hidden="true">→</span></a></article><div class="dashboard-kpis"><a class="overview-card" href="#rivales" data-kpi="position"><small>POSICIÓN EN LA LIGA</small><strong id="overview-position" data-count="-1">—</strong><span>Ver managers →</span></a><a class="overview-card" href="#plantilla" data-kpi="value"><small>VALOR DEL EQUIPO</small><strong id="overview-value" data-count="money">—</strong><span>Ver plantilla →</span></a><a class="overview-card" href="#partidos" data-kpi="points"><small>PUNTOS DE JORNADA</small><strong id="overview-points">—</strong><span>Ver partidos →</span></a><a class="overview-card" href="#mercado" data-kpi="market"><small>MERCADO ACTIVO</small><strong id="overview-market">—</strong><span>Explorar fichajes →</span></a><div class="balance-strip"><span>SALDO DISPONIBLE</span><strong id="balance" data-count="money">—</strong></div></div></div>
 
         <div class="section-heading"><div><div class="eyebrow">LO IMPORTANTE AHORA</div><h2>Tu siguiente movimiento</h2></div><span class="section-note">Recomendaciones orientativas</span></div>
         <div id="recommendations" class="recommendation-grid"></div>
+
+        <div class="section-divider" data-group="TU EQUIPO"><span class="section-divider-line"></span><span class="section-divider-label">TU EQUIPO</span><span class="section-divider-line"></span></div>
 
         <section id="plantilla" class="section-block squad-section">
           <div class="section-heading"><div><div class="eyebrow">TU EQUIPO · LIGA PREMIUM</div><h2>Constructor de alineación</h2><p class="section-desc">Ordena el once, elige capitán y guarda un borrador local.</p></div><div class="formation-control"><label for="formation">FORMACIÓN</label><select id="formation"><option>4-3-3</option><option>4-4-2</option><option>3-4-3</option><option>3-5-2</option><option>4-5-1</option><option>5-3-2</option><option>5-4-1</option><optgroup label="Formaciones Premium"><option>3-6-1</option><option>3-3-4</option><option>4-2-4</option><option>4-6-0</option><option>5-2-3</option></optgroup></select></div></div>
@@ -68,7 +88,7 @@
           <div class="builder-footer"><div class="draft-state"><span class="live-dot"></span><span id="draft-status">Borrador local</span></div><button id="save-draft" class="primary-button">Guardar borrador <span>→</span></button></div>
         </section>
 
-        <section id="partidos" class="section-block fixtures-section"><div class="section-heading"><div><div class="eyebrow">PRÓXIMA JORNADA · FUTBOLFANTASY</div><h2>Partidos y onces probables</h2><p class="section-desc">Alineaciones orientativas sujetas a cambios antes del partido.</p></div><div class="fixture-controls"><label for="fixture-metric">VER JUGADORES</label><select id="fixture-metric"><option value="form">Forma y probabilidad</option><option value="market">Valores de mercado</option><option value="points">Puntos última jornada</option></select><span id="fixtures-count" class="count-pill">—</span></div></div><div id="fixture-tabs" class="fixture-tabs"></div><div id="fixture-detail" class="fixture-detail"></div></section>
+        <div class="section-divider" data-group="DECIDIR"><span class="section-divider-line"></span><span class="section-divider-label">DECIDIR</span><span class="section-divider-line"></span></div>
 
         <section id="mercado" class="section-block">
           <div class="section-heading"><div><div class="eyebrow">FICHAJES DISPONIBLES</div><h2>Mercado de tu liga</h2><p class="section-desc">Separado por origen y conservando el orden del juego.</p></div><span id="market-count" class="count-pill">—</span></div>
@@ -77,8 +97,15 @@
           <div class="market-group"><div class="market-group-heading"><h3>En venta por managers</h3><span id="manager-market-count">—</span></div><div id="manager-market-grid" class="player-grid"></div></div>
         </section>
 
+        <section id="ofertas" class="section-block">
+          <div class="section-heading"><div><div class="eyebrow">INTERÉS RECIBIDO</div><h2>Ofertas por tus jugadores</h2><p class="section-desc">Solo tus anuncios activos. Comparamos el precio ofrecido con el valor del jugador: si es mayor, conviene vender.</p></div><span id="offer-count" class="count-pill">—</span></div>
+          <div id="offer-grid" class="insight-grid"></div>
+        </section>
+
+        <div class="section-divider" data-group="VIGILAR"><span class="section-divider-line"></span><span class="section-divider-label">VIGILAR</span><span class="section-divider-line"></span></div>
+
         <section id="radar-clausulas" class="section-block">
-          <div class="section-heading"><div><div class="eyebrow">RADAR DE RIVALES</div><h2>Clausulazos a vigilar</h2><p class="section-desc">Jugadores de otros managers con señales de subida, titularidad o producción.</p></div><div class="section-tools"><select id="radar-trend-filter" aria-label="Filtrar clausulazos por tendencia"><option value="all">Todas las tendencias</option><option value="up">Solo subidas</option><option value="down">Solo bajadas</option></select><span id="radar-count" class="count-pill">—</span></div></div>
+          <div class="section-heading"><div><div class="eyebrow">RADAR DE RIVALES</div><h2>Clausulazos a vigilar</h2><p class="section-desc">Jugadores de otros managers ordenados por calidad de cláusula: primero los que menos tardan en recuperar el sobreprecio y al final los bloqueados que aún tardan. Si el precio baja, estimamos cuántos días puede caer y si el freno apunta a un rebote; es una proyección lineal, no una garantía.</p></div><div class="section-tools"><select id="radar-group-filter" aria-label="Filtrar clausulazos por estado"><option value="all">Todos los estados</option><option value="A">Disponibles ahora</option><option value="B">Se desbloquean en 24 h</option><option value="C">Bloqueados más adelante</option></select><select id="radar-trend-filter" aria-label="Filtrar clausulazos por tendencia"><option value="all">Todas las tendencias</option><option value="up">Solo subidas</option><option value="down">Solo bajadas</option></select><span id="radar-count" class="count-pill">—</span></div></div>
           <div id="clause-radar-grid" class="insight-grid"></div>
           <button id="radar-more" class="history-button hidden">Mostrar más jugadores ↓</button>
         </section>
@@ -93,8 +120,12 @@
           <div id="favorites-grid" class="player-grid"></div>
         </section>
 
+        <div class="section-divider" data-group="LA LIGA"><span class="section-divider-line"></span><span class="section-divider-label">LA LIGA</span><span class="section-divider-line"></span></div>
+
+        <section id="partidos" class="section-block fixtures-section"><div class="section-heading"><div><div class="eyebrow">PRÓXIMA JORNADA · FUTBOLFANTASY</div><h2>Partidos y onces probables</h2><p class="section-desc">Alineaciones orientativas sujetas a cambios antes del partido.</p></div><div class="fixture-controls"><label for="fixture-metric">VER JUGADORES</label><select id="fixture-metric"><option value="form">Forma y probabilidad</option><option value="market">Valores de mercado</option><option value="points">Puntos última jornada</option></select><span id="fixtures-count" class="count-pill">—</span></div></div><div id="fixture-tabs" class="fixture-tabs"></div><div id="fixture-detail" class="fixture-detail"></div></section>
+
         <div class="lower-grid">
-          <section id="rivales" class="section-block compact-block"><div class="section-heading"><div><div class="eyebrow">RADAR DE LIGA</div><h2>Managers de la liga</h2></div><div class="section-tools"><select id="manager-trend-filter" aria-label="Filtrar plantillas por tendencia"><option value="all">Todos los jugadores</option><option value="up">Solo subidas</option><option value="down">Solo bajadas</option></select><span id="rival-count" class="count-pill">—</span></div></div><div class="rival-notice">Los saldos de otros managers no están disponibles. La variación puede cubrir solo parte de cada plantilla.</div><div id="rival-list" class="rival-list"></div></section>
+          <section id="rivales" class="section-block compact-block"><div class="section-heading"><div><div class="eyebrow">RADAR DE LIGA</div><h2>Managers de la liga</h2></div><div class="section-tools"><select id="manager-trend-filter" aria-label="Filtrar plantillas por tendencia"><option value="all">Todos los jugadores</option><option value="up">Solo subidas</option><option value="down">Solo bajadas</option></select><span id="rival-count" class="count-pill">—</span></div></div><div class="rival-notice">El saldo de cada rival es una estimación: LaLiga no lo publica y se reconstruye desde la actividad de la liga. La variación diaria puede cubrir solo parte de cada plantilla.</div><div id="rival-list" class="rival-list"></div></section>
         </div>
         <section id="actividad" class="section-block activity-section"><div class="section-heading"><div><div class="eyebrow">MOVIMIENTOS DE LIGA</div><h2>Actividad reciente</h2></div><span class="live-label"><span class="live-dot"></span> LIGA</span></div><div class="activity-note">La actividad muestra los códigos que entrega la API. Cuando no confirma el sentido, mostramos el traspaso entre managers sin afirmar quién compró o vendió. Las pujas abiertas no se publican.</div><div id="activity-list" class="activity-list"></div><button id="activity-more" class="history-button">Cargar movimientos anteriores ↓</button></section>
         <footer class="page-footer"><span>FANTASY ADVISOR <b>·</b> Hecho para decidir mejor.</span><span>Los cambios que hagas aquí son borradores locales. El juego no se modifica.</span></footer>
@@ -109,6 +140,6 @@
     <div class="modal-head"><div><div class="eyebrow">EQUIPO RIVAL</div><h2 id="manager-modal-name">Manager</h2></div><button id="manager-modal-close" class="icon-button" type="button" aria-label="Cerrar equipo rival">×</button></div>
     <div id="manager-modal-detail" class="manager-modal-detail"></div>
   </dialog>
-  <div id="toast" class="toast" role="status"></div>
+  <div id="toast" class="toast" role="status" popover="manual"></div>
 </body>
 </html>
