@@ -15,7 +15,7 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <dialog id="loading-overlay" class="loading-overlay" aria-labelledby="loading-title" aria-busy="true">
+  <dialog id="loading-overlay" class="loading-overlay" closedby="none" aria-labelledby="loading-title" aria-busy="true">
     <div class="loading-card">
       <span class="loading-spinner" aria-hidden="true"></span>
       <b id="loading-title">Preparando tu equipo</b>
@@ -87,10 +87,9 @@
           <div id="builder-view-pitch" class="builder-view">
           <div class="builder-layout">
             <div class="pitch-wrap"><div id="pitch" class="pitch"><button id="choose-captain" class="captain-picker-button" type="button">★ Elegir capitán</button><div id="captain-picker" class="captain-picker" hidden></div><div class="pitch-line halfway"></div><div class="center-circle"></div><div class="penalty-box top"></div><div class="penalty-box bottom"></div><div class="goal top"></div><div class="goal bottom"></div><div id="pitch-rows" class="pitch-rows"></div></div><div id="xi-value-summary" class="squad-value-summary"></div><div id="captain-recommendation" class="captain-recommendation"></div><div class="pitch-hint">Arrastra jugadores a su posición.</div></div>
-            <aside class="bench-panel"><div class="bench-header"><div><b>Tu plantilla</b><small id="bench-count">0 jugadores</small><small>Marca hasta 1 reserva por posición</small></div><select id="bench-trend-filter" aria-label="Filtrar plantilla por tendencia"><option value="all">Todas</option><option value="up">Subiendo</option><option value="down">Bajando</option></select><button id="optimize" class="best-xi-button" type="button" title="Formar el mejor once posible">✦ <span>Mejor XI</span></button></div><div id="bench-list" class="bench-list"></div><div id="bench-value-summary" class="squad-value-summary compact"></div></aside>
+            <aside class="bench-panel"><div class="bench-header"><div class="bench-header-copy"><b>Tu plantilla</b><small id="bench-count">0 jugadores</small><small>Marca hasta 1 reserva por posición · arrastra al campo</small></div><div class="bench-header-actions"><select id="bench-trend-filter" aria-label="Filtrar plantilla por tendencia"><option value="all">Todas</option><option value="up">Subiendo</option><option value="down">Bajando</option></select><button id="optimize" class="best-xi-button" type="button" title="Formar el mejor once posible">✦ <span>Mejor XI</span></button></div></div><div id="bench-list" class="bench-list"></div><div id="bench-value-summary" class="squad-value-summary compact"></div></aside>
           </div>
           </div>
-            <div id="budget-planner"></div>
           <div class="builder-footer"><div class="draft-state"><span class="live-dot"></span><span id="draft-status">Borrador local</span></div><button id="save-draft" class="primary-button">Guardar borrador <span>→</span></button></div>
         </section>
 

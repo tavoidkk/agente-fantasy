@@ -33,7 +33,7 @@ const posCode = {Portero:'POR', Defensa:'DEF', Medio:'MED', Delantero:'DEL', Ent
 const posTone = {Portero:'por', Defensa:'def', Medio:'med', Delantero:'del', Entrenador:'ent'};
 const positionClass = (position) => `pos-${posTone[position]||'other'}`;
 const WATCHLIST_KEY='fantasy-advisor-price-watchlist-v1';
-const RESERVE_KEY='fantasy-advisor-budget-reserve-v1';
+
 const BENCH_KEY='fantasy-advisor-reserves-v1';
 const DASHBOARD_CACHE_KEY='fantasy-advisor-dashboard-cache-v6';
 const formations = {'3-4-3':[1,3,4,3],'3-5-2':[1,3,5,2],'4-3-3':[1,4,3,3],'4-4-2':[1,4,4,2],'4-5-1':[1,4,5,1],'5-3-2':[1,5,3,2],'5-4-1':[1,5,4,1],'3-6-1':[1,3,6,1],'3-3-4':[1,3,3,4],'4-2-4':[1,4,2,4],'4-6-0':[1,4,6,0],'5-2-3':[1,5,2,3]};
@@ -124,8 +124,7 @@ function adviceBadge(advice){
   return `<span class="decision ${tone}" title="${esc(advice.reason||'')}">${esc(advice.action)}</span>`;
 }
 function checkWatchlistAlerts(){const items=watchlist(),all=[...(data?.market||[]),...(data?.roster||[]),...(data?.clauseRadar||[]),...(data?.sellRecommendations||[]),...(data?.rivals||[]).flatMap(r=>r.roster||[])],alerts=[];for(const [id,item] of Object.entries(items)){const player=all.find(p=>String(p.masterId)===id),value=player?.ffValue??player?.ff?.value;if(value==null||item.lastValue==null||Number(value)===Number(item.lastValue))continue;const delta=Number(value)-Number(item.lastValue);alerts.push(`${item.name} ${delta>0?'↑':'↓'} ${money(Math.abs(delta))}`);item.lastValue=value}if(alerts.length){localStorage.setItem(WATCHLIST_KEY,JSON.stringify(items));toast(`Cambios FF: ${alerts.slice(0,3).join(' · ')}${alerts.length>3?` y ${alerts.length-3} más`:''}`)}}
-function budgetReserve(){const amount=Number(localStorage.getItem(RESERVE_KEY));return Number.isFinite(amount)&&amount>0?amount:0}
-function saveBudgetReserve(value){const amount=Math.max(0,Number(value)||0);localStorage.setItem(RESERVE_KEY,String(amount));renderBudgetPlanner()}
+
 function playerById(id){return data?.roster.find(p=>p.id===String(id))}
 function initials(name){return String(name||'').split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase()}
 function portrait(url,name,cls='',clubImage=null){const photo=url?`<img class="${cls}" src="${esc(url)}" alt="Foto de ${esc(name)}" loading="lazy" onload="this.parentElement.querySelector('.portrait-fallback')?.style.setProperty('display','none')" onerror="this.style.display='none';this.parentElement.querySelector('.portrait-fallback')?.style.setProperty('display','grid')">`:'';const crest=clubImage?`<img class="club-crest" src="${esc(clubImage)}" alt="" aria-hidden="true" loading="lazy" onerror="this.remove()">`:'';return photo+crest}
@@ -199,7 +198,13 @@ async function loadDashboard(force=false,background=false){
   if(block)openUpdateOverlay(force?'Actualizando tu liga':'Preparando tu equipo',force?'Vamos a leer tu liga y las fuentes de precios…':'Cargando los datos más recientes…');
   else setSyncState('syncing');
   try{
-    if(force)await fetch('/api/refresh',{method:'POST'});
+    if(force){
+      const refreshRes=await fetch('/api/refresh',{method:'POST'});
+      if(!refreshRes.ok)throw new Error('No se pudo iniciar la actualización.');
+      const refreshState=await refreshRes.json().catch(()=>null);
+      if(refreshState?.progress)applyProgress(refreshState.progress);
+      await waitForDashboard();
+    }
     const headers=(!force&&lastEtag)?{'If-None-Match':lastEtag}:{};
     let res=await fetch('/api/dashboard',{cache:'no-store',headers});
     if(res.status===202){
@@ -223,7 +228,11 @@ async function waitForDashboard(){
   while(Date.now()<deadline){
     let state=null;
     try{state=await (await fetch('/api/progress',{cache:'no-store'})).json()}catch{}
-    if(state){if(!state.error)applyProgress(state.progress);if(state.loading===false)return}
+    if(state){
+      if(state.error){if(state.loading===false)throw new Error(state.error)}
+      else applyProgress(state.progress);
+      if(state.loading===false)return;
+    }
     await new Promise(resolve=>setTimeout(resolve,450));
   }
 }
@@ -276,7 +285,7 @@ function renderDashboard(){
   renderFixtures();
   const fieldCount=data.roster.filter(p=>p.position!=='Entrenador').length;const coachCount=data.roster.length-fieldCount;
   $('#bench-count').textContent=`${fieldCount} jugadores${coachCount?` · ${coachCount} entrenadores`:''}`;
-  renderRecommendations();renderMarket();renderOffers();renderRivals();renderActivity();renderClauseRadar();renderSales();renderFavorites();renderBudgetPlanner();wireCountdowns();
+  renderRecommendations();renderMarket();renderOffers();renderRivals();renderActivity();renderClauseRadar();renderSales();renderFavorites();wireCountdowns();
 }
 
 function renderSquadTotals(){
@@ -284,14 +293,6 @@ function renderSquadTotals(){
   const movement=data.teamPriceMovement||{},delta=movement.dailyChange;
   const summary=`<div><small>PLANTILLA COMPLETA · JUGADORES Y ENTRENADORES</small><b>${money(data.teamValue)}</b><span title="${esc(movement.source||'Variación estimada')}" class="${delta==null?'muted':delta>0?'trend-up':delta<0?'trend-down':'muted'}">${delta==null?'Cambio diario n/d':`${movement.source?.startsWith('Suma parcial')?'≈ ':''}${delta>0?'↑':delta<0?'↓':'•'} ${money(Math.abs(delta))} / día`}</span></div>`;
   const xi=$('#xi-value-summary'),rest=$('#bench-value-summary');if(xi)xi.innerHTML=summary;if(rest)rest.innerHTML='';
-}
-
-function renderBudgetPlanner(){
-  if(!data)return;const root=$('#budget-planner');if(!root)return;
-  const reserve=budgetReserve(),balance=Number(data.balance)||0,available=Math.max(0,balance-reserve),premium=data.leaguePremiums||{};
-  const picks=(data.market||[]).filter(p=>p.recommended&&p.recommendedBidCeiling!=null).slice(0,3);
-  root.innerHTML=`<section class="budget-panel budget-panel-simple"><div class="budget-head"><div><span class="eyebrow">TU PRESUPUESTO</span><h3>Saldo y pujas sugeridas</h3></div><label>RESERVAR <input id="budget-reserve" type="number" min="0" step="100000" value="${reserve}" aria-label="Saldo que quieres reservar"></label></div><div class="budget-stats"><article><small>SALDO</small><b>${money(data.balance)}</b></article><article><small>TRAS RESERVA</small><b>${money(available)}</b></article><article><small>SOBREPRECIO MEDIANO LIGA</small><b>${premium.medianPct==null?'n/d':`${premium.medianPct>0?'+':''}${average(premium.medianPct)}%`}</b><em>${premium.sample||0} operaciones</em></article></div><p class="budget-explainer">Las pujas se calculan por precio de mercado, compras observadas, calidad y tendencia. El saldo se muestra aparte y no reduce el objetivo recomendado.</p><div class="budget-picks">${picks.map(p=>`<button type="button" class="budget-pick" data-budget-player="${esc(p.masterId)}"><span>★ ${esc(p.name)}<small>${p.bidGuidance?.reason?esc(p.bidGuidance.reason):'Oportunidad recomendada'}</small></span><b>${money(p.recommendedBidTarget??p.recommendedBidCeiling)}<small>objetivo</small></b></button>`).join('')||'<span class="muted">Sin compras recomendadas con los datos actuales.</span>'}</div></section>`;
-  $('#budget-reserve')?.addEventListener('change',event=>saveBudgetReserve(event.target.value));root.querySelectorAll('[data-budget-player]').forEach(button=>button.addEventListener('click',()=>openPlayer(button.dataset.budgetPlayer)));
 }
 
 function renderRecommendations(){
@@ -669,7 +670,7 @@ function renderBuilder(){
   $('#choose-captain').onclick=event=>{event.stopPropagation();picker.hidden=!picker.hidden};
   picker.querySelectorAll('[data-captain-choice]').forEach(button=>button.addEventListener('click',event=>{event.stopPropagation();captainId=button.dataset.captainChoice;picker.hidden=true;renderBuilder();$('#draft-status').textContent='Capitán modificado · pendiente de guardar'}));
   wireBuilderEvents();wireWatchButtons('#pitch-rows, #bench-list');document.querySelectorAll('.reserve-toggle').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();const position=button.dataset.reservePosition,id=button.dataset.reservePlayer;if(reserveIds[position]===id)delete reserveIds[position];else reserveIds[position]=id;localStorage.setItem(BENCH_KEY,JSON.stringify(reserveIds));renderBuilder()}));
-  renderSquadTotals();renderBudgetPlanner();
+  renderSquadTotals();
   const fieldScroll=document.querySelector('.pitch-wrap');if(fieldScroll&&window.innerWidth<=700)fieldScroll.scrollLeft=Math.max(0,(fieldScroll.scrollWidth-fieldScroll.clientWidth)/2);
 }
 

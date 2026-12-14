@@ -60,10 +60,19 @@
       const players = (group.players || []).filter(player => trendMatches(player));
       if (!players.length) return '';
       const label = group.position;
-      return `<section class="bench-group"><div class="bench-group-title">${esc(label)} <span>${players.length}</span></div>${players.map(player => {
+      const posTag = `<span class="position-tag ${helpers.positionClass(label)}">${esc(helpers.posCode[label] || '—')}</span>`;
+      return `<section class="bench-group"><div class="bench-group-title"><span class="bench-group-label">${posTag}${esc(label)}</span><span class="bench-group-count">${players.length}</span></div><div class="bench-group-grid">${players.map(player => {
         const isXI = inXI.has(player.id);
-        return `<div class="bench-player ${isXI ? 'in-xi' : ''}" role="button" tabindex="0" aria-label="Abrir ficha de ${esc(player.name)}; arrastra para cambiar su posición" title="Abre la ficha · arrastra para alinear" draggable="true" data-player-id="${esc(player.id)}"><div class="mini-portrait">${portrait(player)}</div><div class="bench-info"><div class="bench-player-title"><b>${esc(player.name)}</b>${player.dailyChange == null ? '' : `<em class="${player.dailyChange > 0 ? 'trend-up' : player.dailyChange < 0 ? 'trend-down' : 'muted'}">${player.dailyChange > 0 ? '↑' : '↓'} ${money(Math.abs(player.dailyChange))}</em>`}${watchButton(player.masterId)}${investment(player)}</div><small>${player.probability == null ? 'Titularidad n/d' : `${helpers.number(player.probability)}% titularidad`}${player.id === group.captainId ? ' · CAPITÁN' : ''}</small></div><div class="bench-value">${esc(money(player.value))}<small>${helpers.number(player.points)} pts</small>${player.position !== 'Entrenador' && !isXI ? reserve(player) : ''}</div></div>`;
-      }).join('')}</section>`;
+        const daily = player.dailyChange;
+        const dailyClass = daily == null ? 'muted' : daily > 0 ? 'trend-up' : daily < 0 ? 'trend-down' : 'muted';
+        const dailyText = daily == null ? 'n/d' : `${daily > 0 ? '↑' : daily < 0 ? '↓' : '•'} ${money(Math.abs(daily))}`;
+        const subText = [
+          player.probability == null ? 'Titularidad n/d' : `${helpers.number(player.probability)}% titularidad`,
+          player.club ? esc(player.club) : '',
+        ].filter(Boolean).join(' · ');
+        const showReserve = player.position !== 'Entrenador' && !isXI;
+        return `<article class="bench-player ${isXI ? 'in-xi' : ''}" role="button" tabindex="0" aria-label="Abrir ficha de ${esc(player.name)}; arrastra para cambiar su posición" title="Abre la ficha · arrastra para alinear" draggable="true" data-player-id="${esc(player.id)}"><div class="bench-card-top"><div class="mini-portrait">${portrait(player)}</div><div class="bench-info"><div class="bench-player-title"><b>${esc(player.name)}</b>${isXI ? '<span class="bench-xi-badge">XI</span>' : ''}${player.id === group.captainId ? '<span class="bench-cap-badge" title="Capitán">★ C</span>' : ''}</div><small>${subText}</small></div>${watchButton(player.masterId)}</div><div class="bench-card-metrics"><div class="bench-stat"><small>VALOR</small><b>${esc(money(player.value))}</b></div><div class="bench-stat"><small>PUNTOS</small><b>${helpers.number(player.points)} pts</b></div><div class="bench-stat"><small>CAMBIO/DÍA</small><span class="bench-daily ${dailyClass}">${esc(dailyText)}</span></div></div><div class="bench-card-foot">${investment(player)}${showReserve ? reserve(player) : ''}</div></article>`;
+      }).join('')}</div></section>`;
     }).join('');
   }
 
