@@ -18,6 +18,7 @@
 
 - [Qué es](#qué-es-agente-fantasy)
 - [Qué puedes hacer](#qué-puedes-hacer)
+- [Capturas](#capturas)
 - [Cómo funciona](#cómo-funciona)
 - [Inicio local](#inicio-local)
 - [Comandos](#comandos)
@@ -44,6 +45,70 @@ La aplicación se ejecuta en tu ordenador. Las recomendaciones explican los dato
 | **Ficha e historial** | Consulta referencias de precio, variaciones e historial local recopilado por la aplicación. |
 | **Favoritos y búsqueda** | Sigue jugadores en este navegador y busca jugadores, clubes o managers dentro de la liga. |
 | **IA opcional** | Configura OpenRouter desde la interfaz para obtener propuestas explicables. La aplicación funciona también sin IA. |
+
+## Capturas
+
+Capturas reales del panel. Los nombres de managers y de la liga se han sustituido por alias para no exponer datos de la liga.
+
+### Clausulazos a vigilar
+
+Jugadores de otros managers ordenados por calidad de cláusula: disponibilidad, sobreprecio frente al valor de liga, tendencia diaria y recuperación estimada del sobreprecio.
+
+![Radar de clausulazos con jugadores de otros managers, su cláusula y los días estimados para recuperar el sobreprecio](docs/capturas/clausulazos.webp)
+
+### Mercado de tu liga
+
+Jugadores libres del mercado de LALIGA con precio, tendencia diaria, rango orientativo de puja y acceso a la ficha.
+
+![Mercado de LALIGA con jugadores libres, precio, tendencia y rango de puja](docs/capturas/mercado.webp)
+
+### En venta por managers
+
+Jugadores anunciados por otros managers: precio de salida, valor de liga, puja orientativa y ofertas activas.
+
+![Jugadores en venta por managers con precio de salida, valor de liga y puja orientativa](docs/capturas/mercado-managers.webp)
+
+### Ofertas por tus jugadores
+
+Ofertas activas por tus anuncios comparadas con el valor del jugador para decidir si conviene vender.
+
+![Ofertas recibidas por tus jugadores comparadas con su valor de liga](docs/capturas/ofertas.webp)
+
+### Ficha del jugador
+
+Detalle con precio actual, máximos y mínimos de 30 días, dueño, cláusula y recomendación de puja.
+
+![Ficha de un jugador con precio actual, rango de 30 días, cláusula y recomendación](docs/capturas/ficha-jugador.webp)
+
+### Constructor de alineación
+
+Once por formación sobre el campo, estado de cada jugador, capitán recomendado y borrador local.
+
+![Constructor de alineación con el once sobre el campo y la plantilla al lado](docs/capturas/plantilla.webp)
+
+### Resumen del panel
+
+Posición, valor del equipo, puntos de jornada, mercado activo, saldo disponible y recomendaciones del momento.
+
+![Resumen del panel con posición, valor del equipo, puntos, mercado y saldo disponible](docs/capturas/resumen.webp)
+
+### Partidos y onces probables
+
+Próximos partidos de la jornada con alineaciones probables de FutbolFantasy, probabilidad de titularidad y suplentes.
+
+![Partidos de la jornada con onces probables, probabilidad de titularidad y suplentes](docs/capturas/partidos.webp)
+
+### Managers de la liga
+
+Plantillas rivales, saldo estimado a partir de la actividad y variación diaria de valor.
+
+![Managers de la liga con plantilla, saldo estimado y variación diaria de valor](docs/capturas/managers.webp)
+
+### Actividad reciente
+
+Movimientos de liga detectados en la API, con importe y jugador cuando se puede identificar.
+
+![Actividad reciente de la liga con movimientos, importes y jugadores](docs/capturas/actividad.webp)
 
 ## Cómo funciona
 
